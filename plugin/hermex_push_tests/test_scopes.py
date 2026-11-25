@@ -112,3 +112,68 @@ def test_a_failing_push_never_breaks_the_hosts_hooks(served):
     served["undo"]()
     served["undo"] = serve_every_profile(served["class"], lambda: "code-man", broken)
     assert manager.invoke_hook("pre_llm_call", session_id="s", platform="tui") == ["host result"]
+
+
+def run_cron_turn(manager, session_id):
+    manager.invoke_hook("pre_llm_call", session_id=session_id, platform="cron")
+    manager.invoke_hook("post_llm_call", session_id=session_id, platform="cron", user_message="hi",
+                        assistant_response="A report.")
+    manager.invoke_hook("on_session_end", session_id=session_id, platform="cron", completed=True, turn_id="t1")
+
+
+def test_profiles_keep_independent_notify_cron_modes(keys, sender):
+    state = {"profile": "code-man", "pushes": []}
+    modes = {"code-man": "all", "inbox-triage": "off"}
+
+    def make_push(profile):
+        push = HermexPush(profile=profile, sender=sender, keys_loader=lambda: keys,
+                          relay_url=lambda: "https://relay.test/", schedule=lambda delay, fn: None,
+                          notify_cron=lambda p=profile: modes[p])
+        state["pushes"].append(push)
+        return push
+
+    manager_class = type("PluginManager", (DispatchMixin,), {"__init__": manager_init})
+    undo = serve_every_profile(manager_class, lambda: state["profile"], make_push)
+    try:
+        manager = manager_class()
+        run_cron_turn(manager, "local-aaa")
+        assert [e["kind"] for _, e in sender.events if e["kind"] != "progress"] == ["reply"]
+        sender.events.clear()
+        state["profile"] = "inbox-triage"
+        run_cron_turn(manager, "local-bbb")
+        assert sender.events == []
+        assert [push._profile for push in state["pushes"]] == ["code-man", "inbox-triage"]
+    finally:
+        if undo:
+            undo()
+
+
+def test_default_resolver_follows_the_bound_profile_home(hermes_home, keys, sender, monkeypatch):
+    # The reader goes through the host's profile-scope-aware config loader; here the scope is
+    # bound the standalone way (HERMES_HOME), which is what a per-profile process sees. Under
+    # multiplex the host binds the same loader via contextvar — the plugin read path is identical.
+    pytest.importorskip("hermes_cli.plugins_state")
+    import yaml
+    homes = {}
+    for name, mode in (("alpha", "all"), ("beta", "off")):
+        home = hermes_home / "profiles" / name
+        home.mkdir(parents=True)
+        (home / "config.yaml").write_text(yaml.safe_dump(
+            {"plugins": {"entries": {"hermex-push": {"settings": {"notify_cron": mode}}}}}))
+        homes[name] = home
+    push = HermexPush(sender=sender, keys_loader=lambda: keys,
+                      relay_url=lambda: "https://relay.test/", schedule=lambda d, f: None)
+
+    def cron_turn(session_id):
+        push.pre_llm_call(session_id=session_id, platform="cron")
+        push.post_llm_call(session_id=session_id, platform="cron", user_message="hi",
+                           assistant_response="A report.")
+        push.on_session_end(session_id=session_id, platform="cron", completed=True, turn_id="t1")
+
+    monkeypatch.setenv("HERMES_HOME", str(homes["alpha"]))
+    cron_turn("local-aaa")
+    assert [e["kind"] for _, e in sender.events if e["kind"] != "progress"] == ["reply"]
+    sender.events.clear()
+    monkeypatch.setenv("HERMES_HOME", str(homes["beta"]))
+    cron_turn("local-bbb")
+    assert sender.events == []

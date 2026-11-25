@@ -7,7 +7,9 @@ or ``turn_error`` (or nothing, for an interrupted turn or a reply the agent mark
 ``pre_approval_request`` observer, questions from ``pre_tool_call`` on the ``clarify`` tool.
 Every callback swallows its own errors: a push must never break a turn. A session whose
 platform was never seen gets nothing (fail closed), so an evicted chat-platform session can
-never be pushed to the phone by mistake.
+never be pushed to the phone by mistake. The profile's ``notify_cron`` setting (off | errors |
+all, default errors) governs automation banners; it is resolved on the scoped hook thread at
+``pre_llm_call`` and pinned for the turn, so the unscoped flush timer never reads config.
 """
 
 from __future__ import annotations
@@ -19,14 +21,14 @@ import time
 from collections import OrderedDict
 from typing import Any, Callable, Optional
 
-from . import RELAY_URL_ENV
+from . import PLUGIN_NAME, RELAY_URL_ENV
 from .keys import Keys, hermes_root, load_or_create_keys
 from .payload import notify_event, preview, progress_event
 from .privacy import keyed_id
 from .progress import ProgressCoalescer, ProgressSnapshot
 from .relay import RelaySender, ResultFn, allowed_relay_url, notify_url
 from .silence import is_intentional_silence_response, strip_trailing_silence_marker
-from .sources import coarse_source, should_notify
+from .sources import AUTOMATION_PLATFORMS, coarse_source, should_notify
 
 logger = logging.getLogger("hermex_push")
 
@@ -76,6 +78,49 @@ def relay_url_from_env() -> str:
     return value
 
 
+NOTIFY_CRON_MODES = frozenset({"off", "errors", "all"})
+# One warning per distinct invalid value, not per turn: the reader re-runs every pre_llm_call.
+_WARNED_NOTIFY_CRON_VALUES: set[str] = set()
+
+
+def notify_cron_from_config() -> Optional[str]:
+    """The profile's ``plugins.entries.hermex-push.settings.notify_cron``, or None when unset.
+
+    Reads through the host's profile-scope-aware, file-signature-cached config reader (the same
+    path ``ctx.get_config`` uses), so a scoped hook thread gets its own profile's value and an
+    edit applies at the next turn. None means "unset": the caller uses the documented default
+    AND skips the migration-guarded subagent inheritance. Any stored value — including an
+    invalid one, which normalizes to ``errors`` with one warning per distinct raw value —
+    counts as explicitly set for that guard: the user touched the knob. A present-but-null
+    settings key is unset, with no legacy fallback, exactly as ``ctx.get_config`` treats it.
+    Outside hermes-agent, or on any read/normalize failure, the knob is unset: the documented
+    default applies and the hook never raises."""
+    try:
+        from hermes_cli.config import load_config_readonly
+        from hermes_cli.plugins_state import _plugin_settings_entry
+        entry = _plugin_settings_entry(load_config_readonly() or {}, PLUGIN_NAME) or {}
+        settings = entry.get("settings")
+        if isinstance(settings, dict) and "notify_cron" in settings:
+            raw = settings["notify_cron"]
+            if raw is None:
+                return None
+        else:
+            legacy = entry.get("config")  # the legacy subtree ctx.get_config falls back to
+            raw = legacy.get("notify_cron") if isinstance(legacy, dict) else None
+        if raw is None:
+            return None
+        mode = str(raw).strip().lower()
+        if mode in NOTIFY_CRON_MODES:
+            return mode
+        key = str(raw)  # hashable even when the stored value is a list/dict
+        if key not in _WARNED_NOTIFY_CRON_VALUES:
+            _WARNED_NOTIFY_CRON_VALUES.add(key)
+            logger.warning("hermex-push: notify_cron=%r is not off|errors|all; using errors", raw)
+        return "errors"
+    except Exception:
+        return None
+
+
 def bot_name_for(profile: str) -> str:
     """The name Hermex's bot roster shows for a Profile: its Desktop title, then its
     ``display_name``, then the slug, with the default Profile as "Hermes". Read from the host's
@@ -100,6 +145,15 @@ class _Recent(OrderedDict):
         self.move_to_end(key)
         while len(self) > MAX_TRACKED_SESSIONS:
             self.popitem(last=False)
+
+
+def _blank_session() -> dict[str, Any]:
+    """One session's gate state. Platform, mode pin and inherited automation live in ONE
+    record so they evict together: an evicted automation session then has no platform and the
+    gate's existing fail-closed branch applies, instead of a remembered platform meeting a
+    fallen-back mode pin (which would leak a failure banner under an explicit ``off``)."""
+    return {"platform": "", "mode": "errors", "explicit": False, "inherited": "", "subagent": False,
+            "pinned": False}
 
 
 def clarify_question(args: Optional[dict[str, Any]]) -> str:
@@ -127,6 +181,7 @@ class HermexPush:
         relay_url: Callable[[], str] = relay_url_from_env, now: Callable[[], float] = time.time,
         schedule: Optional[Callable[[float, Callable[[], None]], Any]] = None,
         bot_name: Optional[Callable[[], str]] = None,
+        notify_cron: Optional[Callable[[], Optional[str]]] = None,
     ) -> None:
         self._profile = "" if profile == "default" else profile
         self._bot_name = bot_name or (lambda: bot_name_for(self._profile))
@@ -134,13 +189,13 @@ class HermexPush:
         self._keys_loader = keys_loader
         self._relay_url = relay_url
         self._relay_url_cache: tuple[float, str] = (float("-inf"), "")
+        self._notify_cron = notify_cron or notify_cron_from_config
         self._now = now
         self._schedule = schedule or self._timer
         self._lock = threading.RLock()
         self._keys: Optional[Keys] = None
-        self._platform_by_session = _Recent()
+        self._sessions = _Recent()  # session_id -> _blank_session record; gate state evicts as one
         self._reply_by_session = _Recent()
-        self._subagent_sessions = _Recent()
         self._progress = ProgressCoalescer()
         self._flush_at: Optional[float] = None  # when the armed flush fires; None when unarmed
         self._flush_timer: Optional[threading.Timer] = None
@@ -194,14 +249,32 @@ class HermexPush:
         return self._sender.enqueue(notify_url(url, keys.install_key), event, on_result)
 
     def _session(self, session_id: str) -> tuple[str, str, bool]:
-        platform = self._platform_by_session.get(session_id, "")
-        return platform, coarse_source(platform), session_id in self._subagent_sessions
+        record = self._sessions.get(session_id)
+        platform = record["platform"] if record else ""
+        return platform, coarse_source(platform), bool(record and record["subagent"])
+
+    def _mode_for(self, session_id: str) -> tuple[str, bool]:
+        """The turn's pinned ``(mode, explicitly_set)``. A session with no record — evicted, or
+        one whose ``pre_llm_call`` never fired — gets today's default without resolving anything:
+        config reads happen only on scoped hook threads, never on the unscoped flush timer. An
+        evicted session also loses its platform, so the gate fails closed before this fallback
+        can matter for automation banners."""
+        record = self._sessions.get(session_id)
+        return (record["mode"], record["explicit"]) if record else ("errors", False)
+
+    def _gate_platform(self, session_id: str, platform: str) -> str:
+        """A delegated child of an automation session gates as automation when the profile set
+        ``notify_cron`` explicitly (``subagent_start`` records the inheritance); otherwise the
+        session's own platform decides."""
+        record = self._sessions.get(session_id)
+        return (record["inherited"] if record else "") or platform
 
     def _notify(self, kind: str, session_id: str, event_ref: str, **content: Any) -> None:
         """Seal one banner. ``content`` is the ``preview`` fields besides the title, which is
         the bot's name and the kind's label; the name is only read when a banner goes out."""
         platform, source, is_subagent = self._session(session_id)
-        if not should_notify(session_id, platform, kind):
+        mode, _explicit = self._mode_for(session_id)
+        if not should_notify(session_id, self._gate_platform(session_id, platform), kind, mode):
             return
         keys = self._keys_or_none()
         if keys is None:
@@ -222,7 +295,9 @@ class HermexPush:
             self._arm_flush()
             return
         platform, source, is_subagent = self._session(snapshot.session_id)
-        if not should_notify(snapshot.session_id, platform):
+        mode, _explicit = self._mode_for(snapshot.session_id)
+        if not should_notify(snapshot.session_id, self._gate_platform(snapshot.session_id, platform),
+                             None, mode):
             return
         keys = self._keys_or_none()
         if keys is None:
@@ -282,16 +357,29 @@ class HermexPush:
     # -- hook callbacks (kwargs only; unknown kwargs ignored) ------------------------------
 
     def _remember_platform(self, session_id: str, platform: str) -> bool:
-        """Record a session's platform; True the first time the session is seen."""
-        first_sight = session_id not in self._platform_by_session
+        """Record a session's platform; True the first time a platform is seen for the session."""
+        record = self._sessions.get(session_id)
+        first_sight = record is None or not record["platform"]
+        if record is None:
+            record = _blank_session()
         if platform:
-            self._platform_by_session.remember(session_id, platform)
+            record["platform"] = platform
+        self._sessions.remember(session_id, record)
         return first_sight and bool(platform)
 
     def pre_llm_call(self, *, session_id: str = "", platform: str = "", **_: Any) -> None:
         try:
+            # Resolve on the calling (scoped hook) thread, outside the lock: the host's config
+            # reader is profile-scope-aware and file-signature-cached. The pin then governs every
+            # banner and progress event of this turn, including flushes on the unscoped timer.
+            raw = self._notify_cron()
+            mode = raw if raw in NOTIFY_CRON_MODES else "errors"
             with self._lock:
                 first_sight = self._remember_platform(session_id, platform)
+                record = self._sessions.get(session_id)
+                if record is not None:
+                    record["mode"], record["explicit"] = mode, raw is not None
+                    record["pinned"] = True
                 self._reply_by_session.pop(session_id, None)
                 snapshot = self._progress.turn_started(session_id, self._now())
             if first_sight:  # ids and platform only, never content
@@ -316,8 +404,21 @@ class HermexPush:
         try:
             with self._lock:
                 self._remember_platform(session_id, platform)
+                record = self._sessions.get(session_id)
+                # An evicted (or never-started) session has no pin. Re-resolve HERE, on the
+                # scoped hook thread — never on the flush timer — so an explicit off still
+                # silences the failure banner while unset keeps today's errors default.
+                needs_pin = record is not None and not record["pinned"]
                 captured = self._reply_by_session.pop(session_id, None)
                 snapshot = self._progress.turn_ended(session_id, self._now(), failed=bool(failed))
+            if needs_pin:
+                raw = self._notify_cron()
+                with self._lock:
+                    record = self._sessions.get(session_id)
+                    if record is not None and not record["pinned"]:
+                        record["mode"] = raw if raw in NOTIFY_CRON_MODES else "errors"
+                        record["explicit"] = raw is not None
+                        record["pinned"] = True
             self._emit_progress(snapshot)
             if interrupted:
                 return
@@ -397,7 +498,26 @@ class HermexPush:
         except Exception:
             logger.warning("hermex-push: post_approval_response failed", exc_info=True)
 
-    def subagent_start(self, *, child_session_id: Optional[str] = None, **_: Any) -> None:
-        if child_session_id:
+    def subagent_start(self, *, child_session_id: Optional[str] = None, parent_session_id: str = "",
+                       **_: Any) -> None:
+        try:
+            if not child_session_id:
+                return
             with self._lock:
-                self._subagent_sessions.remember(child_session_id, True)
+                child = self._sessions.get(child_session_id)
+                if child is None:
+                    child = _blank_session()
+                    self._sessions.remember(child_session_id, child)
+                child["subagent"] = True
+                # Migration-guarded inheritance (host convention for changed defaults): only an
+                # explicitly set notify_cron gates delegated children as automation. Unset keeps
+                # 0.7.3 behavior — children of cron jobs push — so upgrading changes nothing
+                # until the user touches the knob. The host payload carries parent_session_id.
+                if parent_session_id:
+                    parent = self._sessions.get(parent_session_id)
+                    if parent is not None and parent["explicit"]:
+                        name = (parent["inherited"] or parent["platform"]).strip().lower()
+                        if name in AUTOMATION_PLATFORMS:
+                            child["inherited"] = name
+        except Exception:
+            logger.warning("hermex-push: subagent_start failed", exc_info=True)

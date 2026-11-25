@@ -374,3 +374,407 @@ def test_a_status_change_probes_and_a_watched_answer_restores_the_cadence(keys, 
     push.pre_tool_call(tool_name="search", session_id="s")  # five seconds after the last send
     progress = [(e["sent_at"] - 1000, e["status"]) for _, e in sender.events if e["kind"] == "progress"]
     assert progress == [(0, "running"), (30, "running"), (41, "waiting"), (42, "running"), (47, "running")]
+
+
+# -- notify_cron: off | errors | all ---------------------------------------------------------
+#
+# Red/green legend (plan §4; the owner renamed a #37 test that passed without the feature):
+# - BEHAVIOR-RED: fails on clean 0.7.3 for the behavioral reason. The config-driven trio below
+#   needs no new kwarg, so it runs in the clean venv and fails because 0.7.3 ignores the config.
+# - SIGNATURE-RED: fails on clean 0.7.3 only because the notify_cron/notify_automation kwarg is
+#   new (TypeError); behavioral proof lives in the config-driven trio and the paired controls.
+# - REGRESSION-GUARD: green before and after by design (default-mode and interactive cells).
+
+
+@pytest.fixture
+def push_with(keys, sender):
+    """A push whose notify_cron resolver returns ``mode``; None exercises the unset default."""
+    def _make(mode):
+        clock = {"now": 1000.0}
+        p = HermexPush(profile="work", sender=sender, keys_loader=lambda: keys,
+                       relay_url=lambda: "https://relay.test/", notify_cron=lambda: mode,
+                       now=lambda: clock["now"], schedule=lambda delay, fn: None,
+                       bot_name=lambda: "Inbox Triage")
+        p.clock = clock
+        return p
+    return _make
+
+
+def test_all_mode_cron_turn_pushes_reply_and_progress(push_with, sender, keys):
+    push = push_with("all")
+    run_turn(push, session_id="local-1f7a8d60", platform="cron")
+    events = notifications(sender)
+    assert len(events) == 1 and events[0]["kind"] == "reply"
+    inner = unseal(events[0]["sealed"], preview_key=keys.preview_key, install_key=keys.install_key)
+    assert inner["body"] == "Done."
+    assert [e["status"] for _, e in sender.events if e["kind"] == "progress"] == ["running", "done"]
+
+
+@pytest.mark.parametrize(("reply", "expected"), [("Done.", 1), ("[SILENT]", 0), (" NO_REPLY. ", 0)])
+def test_all_mode_silent_cron_replies_push_nothing_but_normal_ones_do(push_with, sender, reply, expected):
+    # The positive control makes the silent cells discriminating: on clean 0.7.3 every cell
+    # emits zero, so the silent cells alone would pass without the feature (the #37 precedent).
+    push = push_with("all")
+    run_turn(push, session_id="local-1f7a8d60", platform="cron", reply=reply)
+    assert len(notifications(sender)) == expected
+    # Progress is not silence-gated: even a silent turn ends its Live Activity.
+    assert [e["status"] for _, e in sender.events if e["kind"] == "progress"] == ["running", "done"]
+
+
+def test_off_mode_failed_cron_turn_pushes_nothing(push_with, sender):
+    push = push_with("off")
+    push.pre_llm_call(session_id="local-1f7a8d60", platform="cron")
+    push.on_session_end(session_id="local-1f7a8d60", completed=False, interrupted=False, failed=True,
+                        turn_id="t", turn_exit_reason="probe failed", platform="cron")
+    assert sender.events == []
+
+
+def test_off_mode_cron_turn_pushes_nothing_at_all(push_with, sender):
+    push = push_with("off")
+    run_turn(push, session_id="local-1f7a8d60", platform="cron")
+    assert sender.events == []
+
+
+def test_unset_knob_keeps_todays_default(push_with, sender):
+    push = push_with(None)
+    run_turn(push, session_id="local-aaa", platform="cron")
+    assert sender.events == []
+    push.pre_llm_call(session_id="local-bbb", platform="cron")
+    push.on_session_end(session_id="local-bbb", completed=False, interrupted=False, failed=True,
+                        turn_id="t", turn_exit_reason="boom", platform="cron")
+    assert [e["kind"] for e in notifications(sender)] == ["turn_error"]
+
+
+def test_interrupted_cron_turn_under_all_sends_only_progress(push_with, sender):
+    push = push_with("all")
+    push.pre_llm_call(session_id="local-1f7a8d60", platform="cron")
+    push.post_llm_call(session_id="local-1f7a8d60", user_message="q", assistant_response="partial",
+                       platform="cron")
+    push.on_session_end(session_id="local-1f7a8d60", completed=False, interrupted=True, platform="cron")
+    assert notifications(sender) == []
+    assert [e["status"] for _, e in sender.events if e["kind"] == "progress"] == ["running", "done"]
+
+
+def test_clarify_and_approval_on_cron_under_all(push_with, sender, keys):
+    push = push_with("all")
+    sid = "local-1f7a8d60"
+    push.pre_llm_call(session_id=sid, platform="cron")
+    push.pre_tool_call(tool_name="clarify", args={"questions": [{"question": "Which branch?"}]},
+                       session_id=sid, tool_call_id="call-1")
+    push.pre_approval_request(command="rm -rf build", description="Delete build dir", session_id=sid,
+                              surface="cli", request_id="req-1")
+    assert [e["kind"] for e in notifications(sender)] == ["clarify", "approval"]
+    clarify, approval = notifications(sender)
+    assert unseal(clarify["sealed"], preview_key=keys.preview_key, install_key=keys.install_key)["body"] == "Which branch?"
+    assert unseal(approval["sealed"], preview_key=keys.preview_key, install_key=keys.install_key)["body"] == "rm -rf build"
+    assert [e["status"] for _, e in sender.events if e["kind"] == "progress"][-1] == "waiting"
+
+
+def test_subagent_of_cron_inherits_off_when_explicitly_set(push_with, sender):
+    push = push_with("off")
+    push.pre_llm_call(session_id="parent", platform="cron")
+    push.subagent_start(parent_session_id="parent", child_session_id="child-1")
+    run_turn(push, session_id="child-1", platform="subagent")
+    assert sender.events == []
+
+
+def test_subagent_of_cron_errors_mode_keeps_only_failures(push_with, sender):
+    push = push_with("errors")
+    push.pre_llm_call(session_id="parent", platform="cron")
+    push.subagent_start(parent_session_id="parent", child_session_id="child-1")
+    run_turn(push, session_id="child-1", platform="subagent")
+    assert notifications(sender) == []
+    push.subagent_start(parent_session_id="parent", child_session_id="child-2")
+    push.pre_llm_call(session_id="child-2", platform="subagent")
+    push.on_session_end(session_id="child-2", completed=False, interrupted=False, failed=True,
+                        turn_id="t", turn_exit_reason="child failed", platform="subagent")
+    assert [e["kind"] for e in notifications(sender)] == ["turn_error"]
+
+
+def test_subagent_of_cron_still_pushes_when_the_knob_is_unset(push_with, sender):
+    # Migration guard: upgrading changes nothing until the user touches the knob.
+    push = push_with(None)
+    push.pre_llm_call(session_id="parent", platform="cron")
+    push.subagent_start(parent_session_id="parent", child_session_id="child-1")
+    run_turn(push, session_id="child-1", platform="subagent")
+    events = notifications(sender)
+    assert [e["kind"] for e in events] == ["reply"]
+    assert events[0]["is_subagent"] is True
+
+
+def test_subagent_of_interactive_session_is_unaffected_by_the_mode(push_with, sender):
+    push = push_with("off")
+    push.pre_llm_call(session_id="parent", platform="desktop")
+    push.subagent_start(parent_session_id="parent", child_session_id="child-1")
+    run_turn(push, session_id="child-1", platform="subagent")
+    assert [e["kind"] for e in notifications(sender)] == ["reply"]
+
+
+def test_nested_subagent_inherits_through_the_chain(push_with, sender):
+    push = push_with("off")
+    push.pre_llm_call(session_id="parent", platform="kanban")
+    push.subagent_start(parent_session_id="parent", child_session_id="child-1")
+    push.pre_llm_call(session_id="child-1", platform="subagent")
+    push.subagent_start(parent_session_id="child-1", child_session_id="grandchild")
+    run_turn(push, session_id="grandchild", platform="subagent")
+    assert sender.events == []
+
+
+def test_mode_is_pinned_for_the_turn(keys, sender):
+    clock = {"now": 1000.0}
+    mode = {"value": "errors"}
+    push = HermexPush(profile="work", sender=sender, keys_loader=lambda: keys,
+                      relay_url=lambda: "https://relay.test/", notify_cron=lambda: mode["value"],
+                      now=lambda: clock["now"], schedule=lambda delay, fn: None)
+    push.pre_llm_call(session_id="local-1f7a8d60", platform="cron")
+    mode["value"] = "all"  # a config edit mid-turn
+    push.post_llm_call(session_id="local-1f7a8d60", user_message="q", assistant_response="Done.",
+                       platform="cron")
+    push.on_session_end(session_id="local-1f7a8d60", completed=True, turn_id="t", platform="cron")
+    assert notifications(sender) == []  # the turn keeps its pinned mode
+    run_turn(push, session_id="local-2", platform="cron")  # the next turn picks up the edit
+    assert [e["kind"] for e in notifications(sender)] == ["reply"]
+
+
+def test_unwatched_cron_progress_backs_off_under_all(keys, sender):
+    clock = {"now": 1000.0}
+    push = HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
+                      notify_cron=lambda: "all", now=lambda: clock["now"], schedule=lambda delay, fn: None)
+    sender.result = "no_activity"
+    push.pre_llm_call(session_id="local-1f7a8d60", platform="cron")
+    for second in range(1, 170):
+        clock["now"] = 1000.0 + second
+        push.pre_tool_call(tool_name="terminal", session_id="local-1f7a8d60")
+    push.pre_approval_request(command="ls", description="", session_id="local-1f7a8d60",
+                              surface="cli", request_id="r")
+    progress = [(e["sent_at"] - 1000, e["status"]) for _, e in sender.events if e["kind"] == "progress"]
+    assert progress == [(t, "running") for t in (0, 5, 10, 15, 20, 25, 30, 90, 150)] + [(169, "waiting")]
+    assert [e["kind"] for e in notifications(sender)] == ["approval"]
+
+
+def test_cron_tool_progress_coalesces_under_all(keys, sender):
+    clock, delays = {"now": 1000.0}, []
+    push = HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
+                      notify_cron=lambda: "all", now=lambda: clock["now"],
+                      schedule=lambda delay, fn: delays.append(delay))
+    push.pre_llm_call(session_id="local-1f7a8d60", platform="cron")
+    clock["now"] += 3
+    push.pre_tool_call(tool_name="terminal", args={"command": "secret"}, session_id="local-1f7a8d60")
+    push.post_tool_call(tool_name="terminal", session_id="local-1f7a8d60")
+    assert len(sender.events) == 1  # only the turn start went through
+    assert delays == [2.0]
+    clock["now"] += 2
+    push.flush_progress()
+    assert len(sender.events) == 2
+    last = sender.events[-1][1]
+    assert last["tool_calls"] == 1 and "secret" not in str(last)
+
+
+# -- notify_cron config reader (needs hermes-agent importable) -------------------------------
+
+
+def test_notify_cron_reader_unset_returns_none(monkeypatch):
+    pytest.importorskip("hermes_cli.plugins_state")
+    from hermex_push.hooks import notify_cron_from_config
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: {})
+    assert notify_cron_from_config() is None
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    ("all", "all"), (" ALL ", "all"), ("Errors", "errors"), ("off", "off"), ("", "errors"),
+])
+def test_notify_cron_reader_normalizes(monkeypatch, raw, expected):
+    pytest.importorskip("hermes_cli.plugins_state")
+    import hermex_push.hooks as hooks_mod
+    from hermex_push.hooks import notify_cron_from_config
+    monkeypatch.setattr(hooks_mod, "_WARNED_NOTIFY_CRON_VALUES", set())
+    cfg = {"plugins": {"entries": {"hermex-push": {"settings": {"notify_cron": raw}}}}}
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: cfg)
+    assert notify_cron_from_config() == expected
+
+
+def test_notify_cron_reader_invalid_warns_once_per_value(monkeypatch, caplog):
+    pytest.importorskip("hermes_cli.plugins_state")
+    import hermex_push.hooks as hooks_mod
+    cfg = {"plugins": {"entries": {"hermex-push": {"settings": {"notify_cron": "loud"}}}}}
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: cfg)
+    monkeypatch.setattr(hooks_mod, "_WARNED_NOTIFY_CRON_VALUES", set())
+    with caplog.at_level("WARNING", logger="hermex_push"):
+        assert hooks_mod.notify_cron_from_config() == "errors"
+        assert hooks_mod.notify_cron_from_config() == "errors"
+    assert sum("notify_cron" in r.message for r in caplog.records) == 1
+
+
+def test_notify_cron_reader_reads_the_legacy_config_subtree(monkeypatch):
+    pytest.importorskip("hermes_cli.plugins_state")
+    from hermex_push.hooks import notify_cron_from_config
+    cfg = {"plugins": {"entries": {"hermex-push": {"config": {"notify_cron": "all"}}}}}
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: cfg)
+    assert notify_cron_from_config() == "all"
+
+
+def test_a_profile_config_file_drives_the_gate(hermes_home, keys, sender):
+    pytest.importorskip("hermes_cli.plugins_state")
+    import yaml
+    (hermes_home / "config.yaml").write_text(yaml.safe_dump(
+        {"plugins": {"entries": {"hermex-push": {"settings": {"notify_cron": "all"}}}}}))
+    push = HermexPush(profile="default", sender=sender, keys_loader=lambda: keys,
+                      relay_url=lambda: "https://relay.test/", schedule=lambda d, f: None)
+    run_turn(push, session_id="local-1f7a8d60", platform="cron")
+    assert [e["kind"] for e in notifications(sender)] == ["reply"]
+
+
+# -- behavior-red discriminators: drive the DEFAULT reader, no new kwarg ---------------------
+# On clean 0.7.3 these modules are never read, so the config is ignored and each assertion
+# fails for the behavioral reason (not a TypeError). They run in the clean venv too.
+
+
+def _fake_host_config(monkeypatch, mode):
+    cfg = {"plugins": {"entries": {"hermex-push": {"settings": {"notify_cron": mode}}}}}
+    config_mod = types.ModuleType("hermes_cli.config")
+    config_mod.load_config_readonly = lambda: cfg
+    state_mod = types.ModuleType("hermes_cli.plugins_state")
+    state_mod._plugin_settings_entry = lambda config, plugin_id: (
+        (config.get("plugins", {}).get("entries", {}) or {}).get(plugin_id))
+    monkeypatch.setitem(sys.modules, "hermes_cli", types.ModuleType("hermes_cli"))
+    monkeypatch.setitem(sys.modules, "hermes_cli.config", config_mod)
+    monkeypatch.setitem(sys.modules, "hermes_cli.plugins_state", state_mod)
+
+
+def _default_push(keys, sender):
+    return HermexPush(profile="work", sender=sender, keys_loader=lambda: keys,
+                      relay_url=lambda: "https://relay.test/", schedule=lambda d, f: None)
+
+
+def test_config_all_mode_pushes_a_cron_reply(keys, sender, monkeypatch):
+    # BEHAVIOR-RED: clean 0.7.3 ignores the config and pushes nothing.
+    _fake_host_config(monkeypatch, "all")
+    run_turn(_default_push(keys, sender), session_id="local-1f7a8d60", platform="cron")
+    assert [e["kind"] for e in notifications(sender)] == ["reply"]
+
+
+def test_config_off_mode_silences_a_failed_cron_turn(keys, sender, monkeypatch):
+    # BEHAVIOR-RED: clean 0.7.3 pushes the turn_error banner.
+    _fake_host_config(monkeypatch, "off")
+    push = _default_push(keys, sender)
+    push.pre_llm_call(session_id="local-1f7a8d60", platform="cron")
+    push.on_session_end(session_id="local-1f7a8d60", completed=False, interrupted=False, failed=True,
+                        turn_id="t", turn_exit_reason="probe failed", platform="cron")
+    assert sender.events == []
+
+
+def test_config_off_mode_gates_a_cron_subagent(keys, sender, monkeypatch):
+    # BEHAVIOR-RED: clean 0.7.3 pushes the delegated child's reply.
+    _fake_host_config(monkeypatch, "off")
+    push = _default_push(keys, sender)
+    push.pre_llm_call(session_id="parent", platform="cron")
+    push.subagent_start(parent_session_id="parent", child_session_id="child-1")
+    run_turn(push, session_id="child-1", platform="subagent")
+    assert sender.events == []
+
+
+def test_evicted_off_mode_session_still_silences_its_failure(keys, sender, monkeypatch):
+    # BEHAVIOR-RED: the seal re-resolves on the scoped hook thread when the pin was evicted,
+    # so explicit off survives >4096 intervening sessions; clean 0.7.3 pushes turn_error.
+    _fake_host_config(monkeypatch, "off")
+    push = _default_push(keys, sender)
+    push.pre_llm_call(session_id="local-victim", platform="cron")
+    for i in range(4096):
+        push.pre_llm_call(session_id=f"flood-{i}", platform="cron")
+    push.on_session_end(session_id="local-victim", completed=False, interrupted=False, failed=True,
+                        turn_id="t", turn_exit_reason="boom", platform="cron")
+    assert sender.events == []
+
+
+def test_the_resolver_never_runs_on_flush_or_drain_threads(keys, sender):
+    # SIGNATURE-RED on base (kwarg); pins the design's central thread-safety claim.
+    import threading
+    calls = []
+
+    def resolver():
+        calls.append(threading.current_thread().name)
+        return "all"
+
+    clock = {"now": 1000.0}
+    push = HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
+                      notify_cron=resolver, now=lambda: clock["now"], schedule=lambda d, f: None)
+    push.pre_llm_call(session_id="local-1f7a8d60", platform="cron")
+    push.pre_tool_call(tool_name="terminal", session_id="local-1f7a8d60")  # held update
+    flush = threading.Thread(target=push.flush_progress, name="flush-sim")
+    flush.start(); flush.join()
+    drain = threading.Thread(target=push._progress_answered, args=("local-1f7a8d60", "no_activity"),
+                             name="drain-sim")
+    drain.start(); drain.join()
+    push.on_session_end(session_id="local-1f7a8d60", completed=True, turn_id="t", platform="cron")
+    assert calls == ["MainThread"]
+
+
+def test_subagent_of_cron_under_explicit_all_pushes(push_with, sender):
+    # REGRESSION-GUARD: base also pushes a subagent reply; completes the plan's mode×subagent matrix.
+    push = push_with("all")
+    push.pre_llm_call(session_id="parent", platform="cron")
+    push.subagent_start(parent_session_id="parent", child_session_id="child-1")
+    run_turn(push, session_id="child-1", platform="subagent")
+    assert [e["kind"] for e in notifications(sender)] == ["reply"]
+
+
+@pytest.mark.parametrize("raw", [["all"], {"mode": "all"}, True, 3])
+def test_notify_cron_reader_non_scalar_values_never_raise(monkeypatch, raw):
+    pytest.importorskip("hermes_cli.plugins_state")
+    import hermex_push.hooks as hooks_mod
+    monkeypatch.setattr(hooks_mod, "_WARNED_NOTIFY_CRON_VALUES", set())
+    cfg = {"plugins": {"entries": {"hermex-push": {"settings": {"notify_cron": raw}}}}}
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: cfg)
+    assert hooks_mod.notify_cron_from_config() == "errors"
+
+
+def test_notify_cron_reader_loader_failure_is_unset(monkeypatch):
+    pytest.importorskip("hermes_cli.plugins_state")
+    from hermex_push.hooks import notify_cron_from_config
+
+    def boom():
+        raise OSError("no config")
+
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", boom)
+    assert notify_cron_from_config() is None
+
+
+def test_notify_cron_reader_null_settings_key_is_unset_without_legacy_fallback(monkeypatch):
+    # Mirrors ctx.get_config's presence sentinel: a present-but-null settings key wins over legacy.
+    pytest.importorskip("hermes_cli.plugins_state")
+    from hermex_push.hooks import notify_cron_from_config
+    cfg = {"plugins": {"entries": {"hermex-push": {
+        "settings": {"notify_cron": None}, "config": {"notify_cron": "all"}}}}}
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: cfg)
+    assert notify_cron_from_config() is None
+
+
+def test_reader_follows_the_bound_scope_on_a_worker_thread(hermes_home, monkeypatch):
+    # The multiplex path: the host binds the profile home via contextvar, not process env.
+    pytest.importorskip("hermes_cli.plugins_state")
+    hermes_scope = pytest.importorskip("hermes_scope")
+    import threading
+    import yaml
+    from hermex_push.hooks import notify_cron_from_config
+    homes = {}
+    for name, mode in (("alpha", "all"), ("beta", "off")):
+        home = hermes_home / "profiles" / name
+        home.mkdir(parents=True)
+        (home / "config.yaml").write_text(yaml.safe_dump(
+            {"plugins": {"entries": {"hermex-push": {"settings": {"notify_cron": mode}}}}}))
+        homes[name] = home
+    monkeypatch.setenv("HERMES_HOME", str(homes["alpha"]))
+    assert notify_cron_from_config() == "all"
+    result = {}
+
+    def worker():
+        token = hermes_scope.push_state(home=str(homes["beta"]))
+        try:
+            result["bound"] = notify_cron_from_config()
+        finally:
+            hermes_scope.pop_state(token)
+        result["after"] = notify_cron_from_config()
+
+    thread = threading.Thread(target=worker)
+    thread.start(); thread.join()
+    assert result == {"bound": "off", "after": "all"}

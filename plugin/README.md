@@ -199,6 +199,40 @@ because the install key travels in the URL path. Redirects from the relay are re
 Cron `deliver: hermex` and the `input`, `delivery` and `system` kinds are V1.1
 ([hermex#566](https://github.com/uzairansaruzi/hermex/issues/566)).
 
+## Cron and kanban notifications
+
+Automation turns (platform `cron` or `kanban`, Hermes 0.22+) push nothing by default except a
+failed turn's `turn_error` banner — the behavior 0.7.3 shipped. The `notify_cron` setting
+(Desktop Settings → Plugins → Hermex, `hermes plugins config hermex-push`, or
+`plugins.entries.hermex-push.settings.notify_cron` in the profile's `config.yaml`) widens or
+narrows that:
+
+| `notify_cron` | reply | `turn_error` | Live Activity progress |
+|---|---|---|---|
+| `off` | – | – | – |
+| `errors` (default) | – | ✓ | – |
+| `all` | ✓ | ✓ | ✓ |
+
+- `off` is stricter than 0.7.3's "off, with failure passthrough": it silences failure banners
+  too, for hosts that surface cron failures elsewhere.
+- A reply the agent marked `[SILENT]` never pushes, in every mode. Progress is not
+  silence-gated: under `all`, even a silent turn emits its running→done Live Activity updates.
+- The setting is per-profile and applies at the next turn; it is pinned for the turn in
+  progress. When hand-editing `config.yaml`, quote the value — `notify_cron: "off"` — because
+  the host parses YAML 1.1, where unquoted `off`/`no` are booleans, not the expected string.
+  `clarify`/`approval` banners pass under `all` for completeness — automation runs
+  unattended, so those paths rarely fire.
+- Delegated children of an automation session inherit the gate only when `notify_cron` is
+  explicitly set; unset keeps the 0.7.3 behavior where subagent turns push. Inheritance needs
+  the parent session still tracked: like reply capture, it lives in bounded memory, so a
+  gateway juggling more than 4096 concurrent sessions can drop it.
+- Legacy `cron_`/`kanban_` session ids (pre-0.22 hosts) stay skipped in every mode; upgrade the
+  host for the setting to act. Kanban dispatcher workers run in their own process: the plugin
+  must be installed in the assignee profile for their turns to push.
+- Banners cover in-turn events only. `no_agent` script jobs, preflight/credential failures and
+  interrupted turns stay with cron's own delivery; a job's `deliver` target does not affect
+  banners.
+
 ## Development
 
 ```sh
