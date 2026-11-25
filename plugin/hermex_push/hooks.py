@@ -94,7 +94,9 @@ def notify_cron_from_config() -> Optional[str]:
     counts as explicitly set for that guard: the user touched the knob. A present-but-null
     settings key is unset, with no legacy fallback, exactly as ``ctx.get_config`` treats it.
     Outside hermes-agent, or on any read/normalize failure, the knob is unset: the documented
-    default applies and the hook never raises."""
+    default applies and the hook never raises. A host config outage (``ConfigBackendUnavailable``,
+    a ``SystemExit`` subclass) fails closed to ``off`` — never the default, which could emit a
+    failure banner the unavailable config actually opted out of."""
     try:
         from hermes_cli.config import load_config_readonly
         from hermes_cli.plugins_state import _plugin_settings_entry
@@ -117,6 +119,12 @@ def notify_cron_from_config() -> Optional[str]:
             _WARNED_NOTIFY_CRON_VALUES.add(key)
             logger.warning("hermex-push: notify_cron=%r is not off|errors|all; using errors", raw)
         return "errors"
+    except SystemExit:
+        # ConfigBackendUnavailable is a SystemExit subclass by host design, so `except Exception`
+        # would let a config outage escape the hook and break the turn. Contain it and fail
+        # closed to off: the unavailable config might say off.
+        logger.debug("hermex-push: config backend unavailable; notify_cron fails closed to off")
+        return "off"
     except Exception:
         return None
 
@@ -269,11 +277,14 @@ class HermexPush:
         record = self._sessions.get(session_id)
         return (record["inherited"] if record else "") or platform
 
-    def _notify(self, kind: str, session_id: str, event_ref: str, **content: Any) -> None:
+    def _notify(self, kind: str, session_id: str, event_ref: str,
+                _mode_override: Optional[tuple[str, bool]] = None, **content: Any) -> None:
         """Seal one banner. ``content`` is the ``preview`` fields besides the title, which is
-        the bot's name and the kind's label; the name is only read when a banner goes out."""
+        the bot's name and the kind's label; the name is only read when a banner goes out.
+        ``_mode_override`` carries the ending turn's own resolved mode when its pin was evicted
+        and a newer turn may have re-pinned the shared record mid-resolve."""
         platform, source, is_subagent = self._session(session_id)
-        mode, _explicit = self._mode_for(session_id)
+        mode, _explicit = _mode_override or self._mode_for(session_id)
         if not should_notify(session_id, self._gate_platform(session_id, platform), kind, mode):
             return
         keys = self._keys_or_none()
@@ -290,12 +301,13 @@ class HermexPush:
 
     # -- progress -------------------------------------------------------------------------
 
-    def _emit_progress(self, snapshot: Optional[ProgressSnapshot]) -> None:
+    def _emit_progress(self, snapshot: Optional[ProgressSnapshot],
+                       _mode_override: Optional[tuple[str, bool]] = None) -> None:
         if snapshot is None:
             self._arm_flush()
             return
         platform, source, is_subagent = self._session(snapshot.session_id)
-        mode, _explicit = self._mode_for(snapshot.session_id)
+        mode, _explicit = _mode_override or self._mode_for(snapshot.session_id)
         if not should_notify(snapshot.session_id, self._gate_platform(snapshot.session_id, platform),
                              None, mode):
             return
@@ -411,25 +423,30 @@ class HermexPush:
                 needs_pin = record is not None and not record["pinned"]
                 captured = self._reply_by_session.pop(session_id, None)
                 snapshot = self._progress.turn_ended(session_id, self._now(), failed=bool(failed))
+            seal_mode: Optional[tuple[str, bool]] = None
             if needs_pin:
                 raw = self._notify_cron()
+                seal_mode = (raw if raw in NOTIFY_CRON_MODES else "errors", raw is not None)
                 with self._lock:
                     record = self._sessions.get(session_id)
                     if record is not None and not record["pinned"]:
-                        record["mode"] = raw if raw in NOTIFY_CRON_MODES else "errors"
-                        record["explicit"] = raw is not None
+                        record["mode"], record["explicit"] = seal_mode
                         record["pinned"] = True
-            self._emit_progress(snapshot)
+            # The ending turn gates on its OWN resolved mode even if a concurrent pre_llm_call
+            # re-pinned the shared record while the resolver ran (the host can abandon a
+            # timed-out hook without joining it). Never overwrite the newer pin.
+            self._emit_progress(snapshot, _mode_override=seal_mode)
             if interrupted:
                 return
             ref = turn_id or str(int(self._now()))
             if failed:
-                self._notify("turn_error", session_id, ref,
+                self._notify("turn_error", session_id, ref, _mode_override=seal_mode,
                              body=turn_exit_reason or "The agent stopped without finishing.")
             elif completed and captured is not None:
                 user_message, reply = captured
                 if not is_intentional_silence_response(reply):
-                    self._notify("reply", session_id, ref, subtitle=user_message,
+                    self._notify("reply", session_id, ref, _mode_override=seal_mode,
+                                 subtitle=user_message,
                                  body=strip_trailing_silence_marker(reply))
         except Exception:
             logger.warning("hermex-push: on_session_end failed; a push was dropped", exc_info=True)
@@ -513,11 +530,19 @@ class HermexPush:
                 # explicitly set notify_cron gates delegated children as automation. Unset keeps
                 # 0.7.3 behavior — children of cron jobs push — so upgrading changes nothing
                 # until the user touches the knob. The host payload carries parent_session_id.
-                if parent_session_id:
-                    parent = self._sessions.get(parent_session_id)
-                    if parent is not None and parent["explicit"]:
-                        name = (parent["inherited"] or parent["platform"]).strip().lower()
-                        if name in AUTOMATION_PLATFORMS:
-                            child["inherited"] = name
+                parent = self._sessions.get(parent_session_id) if parent_session_id else None
+                if parent is not None and parent["explicit"]:
+                    name = (parent["inherited"] or parent["platform"]).strip().lower()
+                    if name in AUTOMATION_PLATFORMS:
+                        child["inherited"] = name
+                orphan = bool(parent_session_id) and parent is None
+            if orphan and self._notify_cron() == "off":
+                # Parent evicted: lineage unknown. Under an explicit off, fail closed for the
+                # child rather than emit a possibly-automation turn; the marker gates it as
+                # automation. Bounded like reply-capture eviction; unset/errors keep 0.7.3.
+                with self._lock:
+                    child = self._sessions.get(child_session_id)
+                    if child is not None and not child["inherited"]:
+                        child["inherited"] = "cron"
         except Exception:
             logger.warning("hermex-push: subagent_start failed", exc_info=True)

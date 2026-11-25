@@ -23,7 +23,7 @@ requires_env:
 config_schema:
   notify_cron:
     type: str
-    choices: [off, errors, all]
+    choices: ["off", "errors", "all"]
     default: errors
     label: "Cron & kanban notifications"
     description: >

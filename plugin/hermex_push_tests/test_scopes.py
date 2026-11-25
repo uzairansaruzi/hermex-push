@@ -122,6 +122,8 @@ def run_cron_turn(manager, session_id):
 
 
 def test_profiles_keep_independent_notify_cron_modes(keys, sender):
+    # SIGNATURE-RED on base: make_push passes the new notify_cron kwarg; the sharing wrapper
+    # swallows the constructor TypeError and the reply assertion fails downstream.
     state = {"profile": "code-man", "pushes": []}
     modes = {"code-man": "all", "inbox-triage": "off"}
 
@@ -177,3 +179,16 @@ def test_default_resolver_follows_the_bound_profile_home(hermes_home, keys, send
     monkeypatch.setenv("HERMES_HOME", str(homes["beta"]))
     cron_turn("local-bbb")
     assert sender.events == []
+
+
+def test_config_outage_never_breaks_a_served_hook(served, monkeypatch):
+    # The no-own-copy wrapper invokes the callback directly; a SystemExit-class config outage
+    # must be contained by the reader, not escape into the host's turn.
+    backend = pytest.importorskip("hermes_cli.config_backend")
+
+    def outage():
+        raise backend.ConfigBackendUnavailable("probe outage")
+
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", outage)
+    manager = served["class"]()
+    manager.invoke_hook("pre_llm_call", session_id="s", platform="cron")  # must not raise

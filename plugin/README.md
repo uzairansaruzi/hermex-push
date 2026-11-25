@@ -225,7 +225,8 @@ narrows that:
 - Delegated children of an automation session inherit the gate only when `notify_cron` is
   explicitly set; unset keeps the 0.7.3 behavior where subagent turns push. Inheritance needs
   the parent session still tracked: like reply capture, it lives in bounded memory, so a
-  gateway juggling more than 4096 concurrent sessions can drop it.
+  gateway juggling more than 4096 concurrent sessions can drop it — under an explicit `off`
+  an orphaned child then fails closed rather than push.
 - Legacy `cron_`/`kanban_` session ids (pre-0.22 hosts) stay skipped in every mode; upgrade the
   host for the setting to act. Kanban dispatcher workers run in their own process: the plugin
   must be installed in the assignee profile for their turns to push.

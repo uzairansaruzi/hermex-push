@@ -31,37 +31,100 @@ plugin setting under `plugins.entries.hermex-push.settings.notify_cron`:
 
 Diff: 10 files, +527/−21 (≈60 source lines, ≈160 test lines, docs, version).
 
-## Verification (all run locally)
+## Verification (all run locally, post round-1 fixes)
 
 | Check | Result |
 |---|---|
-| Clean venv suite (feature branch) | **270 passed, 18 skipped** |
+| Clean venv suite (feature branch) | **282 passed, 28 skipped** |
 | Clean venv suite (clean main baseline) | 119 passed, 8 skipped |
-| Hermes-env suite (feature branch) | **284 passed, 4 failed + 1 teardown error** |
+| Hermes-env suite (feature branch) | **306 passed, 4 failed + 1 teardown error, 0 skipped** |
 | Hermes-env suite (clean main, same env) | 123 passed, **identical** 4 failures + 1 error |
-| Red-green: new tests on clean 0.7.3 | **150 failed / 120 passed** — 40 behavior-red discriminators; the 120 green = 119 original + 1 intentional regression guard |
+| Red-green: new tests on clean 0.7.3 | **162 failed / 120 passed / 28 skipped** = 157 signature-red TypeErrors + **4 behavior-red AssertionErrors** (kwarg-free config-driven discriminators) + 1 signature-derived AssertionError (scopes test, labeled); 120 green = 119 original + 1 labeled regression guard |
 
 The 4 hermes-env failures + teardown error are pre-existing (host `.env`/key leakage into
 tmp-home fixtures, documented in PR #37); zero new failures in either environment.
 Clean-main worktree for comparison: `~/.hermes/cache/scratch/hermex-main-check`.
 Test venv: `~/.hermes/cache/scratch/hermex-review-venv`.
 
-Two test bugs found and fixed during local runs (both mine, not code bugs):
-fail-closed expectation for non-empty unknown platforms (0.7.3 pushes those by design),
-and a scopes-test helper called with the wrong object type.
+Bugs found and fixed during local runs: fail-closed expectation for non-empty unknown
+platforms (0.7.3 pushes those by design), a scopes-test helper called with the wrong object
+type, and the round-1 reviewer findings below.
 
 ## Model-reviewer passes
 
-- Round 1: kimi-k3.1 (commandcode provider) — correctness/security vs plan + host conventions;
-  glm-5.4 (zai provider) — code quality/upstream fit/tests. Results and applied fixes below.
+**Round 1** (2026-11-25, default model — the delegate dispatch dropped the intended model
+pins; findings still valid and applied):
+- Correctness reviewer: approve-with-changes. Major: reader crashed on unhashable stored
+  values outside its try/except; red-green claim inflated (149/150 base failures were
+  signature-red). Minors: eviction fail-open under explicit off, YAML 1.1 unquoted-off
+  trap, null-settings divergence from ctx.get_config, test-matrix holes.
+- Quality reviewer: approve-with-changes. Same reader crash and eviction findings;
+  red/green labels absent; invalid-value-counts-as-explicit nit; missing explicit-all
+  subagent cell; warned-set test isolation.
 
-_(pending — filled in as rounds complete)_
+**All round-1 findings fixed:**
+1. Reader: whole body guarded, str-keyed warning dedup, None on any failure; non-scalar
+   values normalize to errors without raising; docstring documents invalid=explicit.
+2. Eviction: ONE co-located `_sessions` record (platform/mode/explicit/inherited/subagent/
+   pinned) so gate state evicts together; `on_session_end` re-resolves the mode on the
+   scoped hook thread when unpinned — explicit off survives >4096-session eviction, unset
+   keeps 0.7.3 behavior. (Co-eviction alone was insufficient: on_session_end re-remembers
+   the platform, resurrecting a blank record — the pinned flag + scoped re-resolution
+   closes that.)
+3. Null-settings presence semantics mirror ctx.get_config exactly.
+4. README: quoted `notify_cron: "off"` example + YAML 1.1 boolean note; bounded-inheritance
+   caveat (parent session must still be tracked, like reply capture).
+5. Tests: red/green legend; kwarg-free BEHAVIOR-RED discriminators via fake hermes_cli
+   modules (config trio + eviction); thread-audit test (resolver only on the hook thread,
+   never flush/drain); multiplex contextvar test (hermes_scope.push_state on a worker
+   thread); reader robustness (non-scalar, loader-raises, null-settings); explicit-all
+   subagent cell; non-empty-unknown-platform positive cell; warned-set isolation.
+
+**Round 2** (pinned models, spawned as independent `hermes chat` processes after the
+delegate serializer repeatedly dropped the model/provider fields):
+- `moonshotai/Kimi-K3.1-Pro` via commandcode — correctness/security, verify fixes + hunt
+  regressions. (Bare `kimi-k3.1`/`kimi-k3` 400 on this endpoint; the live /models list gave
+  the prefixed, case-sensitive ID.)
+- `glm-5.4` via zai — quality/upstream-fit/tests (ID confirmed against the live /models list).
+Reports: `~/.hermes/cache/scratch/review-round2-kimi.md` / `review-round2-glm.md`.
+
+**Round 2 — Kimi-K3.1-Pro (commandcode): approve-with-changes → ALL FIXED.**
+Verified the round-1 fixes with live probes (reader robustness, eviction under off AND unset,
+thread audit, real contextvar binding, default event-shape equivalence vs clean 0.7.3), then
+found five issues round 1 missed:
+1. MAJOR: the manifest's own unquoted `choices: [off, ...]` parses as YAML 1.1 → `False`;
+   the Desktop/CLI picker could not save strict-off at all. Fixed: quoted choices; regression
+   test parses plugin.yaml with the host's YAML 1.1 loader, renders the real settings field,
+   and saves `off` through the real writer into an isolated home (passes in the hermes env).
+2. MAJOR: `ConfigBackendUnavailable` is a `SystemExit` subclass — escaped every
+   `except Exception` in reader/hook/wrapper, able to break a turn. Fixed: reader contains
+   SystemExit and fails closed to `off` (not the default — the unavailable config might say
+   off); direct-hook and no-own-copy-wrapper regression tests with the real exception class.
+3. MINOR: seal-time race — a concurrent `pre_llm_call` could re-pin the shared record while
+   the ending turn's resolver ran, and the seal used the newer mode. Fixed: the ending turn
+   gates on its own resolved snapshot (`_mode_override`), never overwrites the newer pin;
+   deterministic two-thread regression test.
+4. MINOR: parent-evicted orphan child still pushed under explicit off. Fixed: orphan path
+   re-resolves on the scoped hook thread and fails closed under explicit off; unset keeps
+   0.7.3 behavior (both tested). README caveat updated.
+5. MINOR: red/green accounting — the fifth base AssertionError was signature-derived (scopes
+   wrapper swallowing the constructor TypeError), not a fifth behavioral discriminator.
+   Corrected above; test labeled.
+
+**Round 2 — glm-5.4 (zai):** running. Report: `~/.hermes/cache/scratch/review-round2-glm.md`.
+
+_(glm results and applied fixes below — pending)_
 
 ## Deviations from the plan (deliberate)
 
-- Missing-pin fallback is `("errors", False)` rather than fail-closed: fail-closed would drop
-  `turn_error` banners for evicted sessions and break zero-change-on-upgrade. No config
-  resolution happens on the fallback path, so the blocker class stays closed.
+- Missing-record fallback is `("errors", False)` without resolution (zero-change for a
+  session whose `pre_llm_call` never fired); an *unpinned* record at seal time re-resolves
+  on the scoped `on_session_end` thread, so explicit `off` survives eviction. Plan D5's
+  "fail closed" wording would have dropped `turn_error` for evicted sessions and broken
+  zero-change-on-upgrade; the re-resolution keeps both properties.
+- Residual bounded-memory boundary (documented in README): subagent inheritance needs the
+  parent record alive; >4096 concurrent sessions between parent turn start and delegation
+  can drop it, same order as 0.7.3's existing reply-capture eviction boundary.
 - No env override shipped (plan D1 left it optional); config.yaml + picker + CLI editor cover
   headless. Can follow later with guarded resolution if the maintainer wants relay-URL parity.
 

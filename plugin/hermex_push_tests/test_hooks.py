@@ -778,3 +778,98 @@ def test_reader_follows_the_bound_scope_on_a_worker_thread(hermes_home, monkeypa
     thread = threading.Thread(target=worker)
     thread.start(); thread.join()
     assert result == {"bound": "off", "after": "all"}
+
+
+# -- round-2 regressions (Kimi-K3.1-Pro review) ----------------------------------------------
+
+
+def test_manifest_choices_survive_yaml_11_and_the_settings_editor(hermes_home):
+    # The host parses manifests as YAML 1.1: unquoted `off` becomes False and the picker
+    # cannot save strict-off. Quote the choices; prove it through the real editor + writer.
+    hermes_yaml = pytest.importorskip("hermes_yaml")
+    # Flat module on older hosts, package (re-exporting the same names) on newer ones.
+    fields_mod = pytest.importorskip("hermes_cli.plugins_settings")
+    from pathlib import Path
+    plugin_dir = Path(__file__).resolve().parents[1]
+    manifest = hermes_yaml.safe_load((plugin_dir / "plugin.yaml").read_text())
+    assert manifest["config_schema"]["notify_cron"]["choices"] == ["off", "errors", "all"]
+    fields = fields_mod.plugin_settings_fields("hermex-push", plugin_dir)
+    field = next(f for f in fields if f["key"] == "notify_cron")
+    assert field["choices"] == ["off", "errors", "all"]
+    assert fields_mod.save_plugin_settings("hermex-push", plugin_dir, {"notify_cron": "off"}) == ["notify_cron"]
+    from hermex_push.hooks import notify_cron_from_config
+    assert notify_cron_from_config() == "off"
+
+
+def test_config_backend_outage_fails_closed_to_off(monkeypatch, keys, sender):
+    # ConfigBackendUnavailable is a SystemExit subclass: it must never escape the hook, and
+    # the outage maps to off (the unavailable config might say off), not to the errors default.
+    backend = pytest.importorskip("hermes_cli.config_backend")
+    from hermex_push.hooks import notify_cron_from_config
+
+    def outage():
+        raise backend.ConfigBackendUnavailable("probe outage")
+
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", outage)
+    assert notify_cron_from_config() == "off"
+    push = HermexPush(profile="work", sender=sender, keys_loader=lambda: keys,
+                      relay_url=lambda: "https://relay.test/", schedule=lambda d, f: None)
+    push.pre_llm_call(session_id="local-1f7a8d60", platform="cron")
+    push.on_session_end(session_id="local-1f7a8d60", completed=False, interrupted=False, failed=True,
+                        turn_id="t", turn_exit_reason="boom", platform="cron")
+    assert sender.events == []
+
+
+def test_seal_keeps_its_own_mode_when_a_new_turn_pins_mid_resolve(keys, sender):
+    # SIGNATURE-RED on base (kwarg). Deterministic two-thread race: the ending turn's resolver
+    # is paused while a newer pre_llm_call re-pins the shared record; the seal must gate on its
+    # OWN resolved mode, not the newer pin.
+    import threading
+    phase = {"name": "flood"}
+    started = threading.Event()
+    release = threading.Event()
+
+    def resolver():
+        if phase["name"] == "seal":
+            started.set()
+            release.wait(5)
+            return "off"
+        return "errors" if phase["name"] == "newturn" else "off"
+
+    push = HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
+                      notify_cron=resolver, schedule=lambda d, f: None)
+    push.pre_llm_call(session_id="victim", platform="cron")
+    for i in range(4096):
+        push.pre_llm_call(session_id=f"flood-{i}", platform="cron")
+    phase["name"] = "seal"
+    end = threading.Thread(target=push.on_session_end, kwargs=dict(
+        session_id="victim", completed=False, interrupted=False, failed=True,
+        turn_id="t", turn_exit_reason="boom", platform="cron"))
+    end.start()
+    assert started.wait(5)
+    phase["name"] = "newturn"
+    push.pre_llm_call(session_id="victim", platform="cron")  # re-pins errors mid-resolve
+    release.set()
+    end.join(5)
+    assert sender.events == []
+
+
+def test_orphan_child_under_explicit_off_fails_closed(push_with, sender):
+    push = push_with("off")
+    push.pre_llm_call(session_id="parent", platform="cron")
+    for i in range(4096):
+        push.pre_llm_call(session_id=f"flood-{i}", platform="cron")
+    push.subagent_start(parent_session_id="parent", child_session_id="child-1")
+    run_turn(push, session_id="child-1", platform="subagent")
+    assert sender.events == []
+
+
+def test_orphan_child_unset_keeps_todays_push(push_with, sender):
+    # REGRESSION-GUARD for zero-change: unset never gates an orphaned child.
+    push = push_with(None)
+    push.pre_llm_call(session_id="parent", platform="cron")
+    for i in range(4096):
+        push.pre_llm_call(session_id=f"flood-{i}", platform="cron")
+    push.subagent_start(parent_session_id="parent", child_session_id="child-1")
+    run_turn(push, session_id="child-1", platform="subagent")
+    assert [e["kind"] for e in notifications(sender)] == ["reply"]
