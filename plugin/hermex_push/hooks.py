@@ -209,6 +209,9 @@ class HermexPush:
         self._keys: Optional[Keys] = None
         self._sessions = _Recent()  # session_id -> _blank_session record; gate state evicts as one
         self._reply_by_session = _Recent()
+        # Instance-wide, never evicted: a per-record counter would reset on eviction and let a
+        # stale worker reclaim the same generation (ABA). Tokens must be unique for the process.
+        self._gen_counter = 0
         self._progress = ProgressCoalescer()
         self._flush_at: Optional[float] = None  # when the armed flush fires; None when unarmed
         self._flush_timer: Optional[threading.Timer] = None
@@ -406,8 +409,9 @@ class HermexPush:
                 record = self._sessions.get(session_id)
                 if record is None:
                     record = _blank_session()
-                record["gen"] += 1
-                gen = record["gen"]
+                self._gen_counter += 1
+                gen = self._gen_counter
+                record["gen"] = gen
                 self._sessions.remember(session_id, record)
             # Resolve on the calling (scoped hook) thread, outside the lock: the host's config
             # reader is profile-scope-aware and file-signature-cached. The pin then governs every

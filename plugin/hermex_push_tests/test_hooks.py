@@ -900,10 +900,15 @@ def test_evicted_child_record_is_a_documented_bounded_memory_boundary(push_with,
     assert [e["kind"] for e in notifications(sender)] == ["reply"]
 
 
-@pytest.mark.parametrize(("stale_mode", "fresh_mode", "expected"), [("all", "off", 0), ("off", "all", 1)])
-def test_stale_pre_llm_call_worker_cannot_overwrite_a_newer_turns_pin(keys, sender, stale_mode, fresh_mode, expected):
+@pytest.mark.parametrize(("stale_mode", "fresh_mode", "expected", "evict"), [
+    ("all", "off", 0, False), ("off", "all", 1, False),
+    ("all", "off", 0, True), ("off", "all", 1, True),  # ABA: eviction must not recycle tokens
+])
+def test_stale_pre_llm_call_worker_cannot_overwrite_a_newer_turns_pin(keys, sender, stale_mode, fresh_mode, expected, evict):
     # SIGNATURE-RED on base (kwarg). The host runs pre_llm_call in an abandonable timeout
-    # worker: a slow stale resolver must not replace the pin a newer turn already committed.
+    # worker: a slow stale resolver must not replace the pin a newer turn already committed —
+    # even when the session record was evicted and rebuilt in between (unique instance-wide
+    # generation tokens, not a per-record counter that resets on eviction).
     import threading
     phase = {"name": "stale"}
     started = threading.Event()
@@ -922,6 +927,9 @@ def test_stale_pre_llm_call_worker_cannot_overwrite_a_newer_turns_pin(keys, send
     old.start()
     assert started.wait(5)
     phase["name"] = "fresh"
+    if evict:
+        for i in range(MAX_TRACKED_SESSIONS):
+            push.pre_llm_call(session_id=f"flood-{i}", platform="cron")
     push.pre_llm_call(session_id="s", platform="cron")  # newer turn commits its own pin
     release.set()
     old.join(5)  # stale worker finishes late; it must drop out
