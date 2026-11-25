@@ -99,8 +99,13 @@ def notify_cron_from_config() -> Optional[str]:
     failure banner the unavailable config actually opted out of."""
     try:
         from hermes_cli.config import load_config_readonly
-        from hermes_cli.plugins_state import _plugin_settings_entry
-        entry = _plugin_settings_entry(load_config_readonly() or {}, PLUGIN_NAME) or {}
+        config = load_config_readonly() or {}
+        # Walk plugins.entries.<id> directly (the docs' plugin-author path) instead of the
+        # private _plugin_settings_entry helper, so an upstream internal move cannot silently
+        # revert an explicit off to failure banners.
+        entries = config.get("plugins", {}).get("entries", {})
+        entry = entries.get(PLUGIN_NAME) if isinstance(entries, dict) else None
+        entry = entry if isinstance(entry, dict) else {}
         settings = entry.get("settings")
         if isinstance(settings, dict) and "notify_cron" in settings:
             raw = settings["notify_cron"]
@@ -161,7 +166,7 @@ def _blank_session() -> dict[str, Any]:
     gate's existing fail-closed branch applies, instead of a remembered platform meeting a
     fallen-back mode pin (which would leak a failure banner under an explicit ``off``)."""
     return {"platform": "", "mode": "errors", "explicit": False, "inherited": "", "subagent": False,
-            "pinned": False}
+            "pinned": False, "parent": ""}
 
 
 def clarify_question(args: Optional[dict[str, Any]]) -> str:
@@ -261,21 +266,35 @@ class HermexPush:
         platform = record["platform"] if record else ""
         return platform, coarse_source(platform), bool(record and record["subagent"])
 
-    def _mode_for(self, session_id: str) -> tuple[str, bool]:
-        """The turn's pinned ``(mode, explicitly_set)``. A session with no record — evicted, or
-        one whose ``pre_llm_call`` never fired — gets today's default without resolving anything:
-        config reads happen only on scoped hook threads, never on the unscoped flush timer. An
-        evicted session also loses its platform, so the gate fails closed before this fallback
-        can matter for automation banners."""
+    def _mode_for(self, session_id: str) -> str:
+        """The turn's pinned mode. A session with no record — evicted, or one whose
+        ``pre_llm_call`` never fired — gets today's default without resolving anything: config
+        reads happen only on scoped hook threads, never on the unscoped flush timer. At seal
+        time an unpinned record is re-resolved on the scoped thread before any banner goes out."""
         record = self._sessions.get(session_id)
-        return (record["mode"], record["explicit"]) if record else ("errors", False)
+        return record["mode"] if record else "errors"
 
     def _gate_platform(self, session_id: str, platform: str) -> str:
         """A delegated child of an automation session gates as automation when the profile set
         ``notify_cron`` explicitly (``subagent_start`` records the inheritance); otherwise the
-        session's own platform decides."""
+        session's own platform decides. Lineage is re-derived lazily so a parent that was
+        evicted at spawn time but tracked again later still gates the child."""
         record = self._sessions.get(session_id)
-        return (record["inherited"] if record else "") or platform
+        if record is None:
+            return platform
+        if record["inherited"]:
+            return record["inherited"]
+        if record["subagent"] and record["parent"]:
+            parent = self._sessions.get(record["parent"])
+            if parent is not None and parent["explicit"]:
+                name = (parent["inherited"] or parent["platform"]).strip().lower()
+                if name in AUTOMATION_PLATFORMS:
+                    record["inherited"] = name
+                    return name
+            elif parent is None and record["explicit"] and record["mode"] == "off":
+                record["inherited"] = "cron"  # lineage unknown; fail closed under explicit off
+                return "cron"
+        return platform
 
     def _notify(self, kind: str, session_id: str, event_ref: str,
                 _mode_override: Optional[tuple[str, bool]] = None, **content: Any) -> None:
@@ -284,7 +303,7 @@ class HermexPush:
         ``_mode_override`` carries the ending turn's own resolved mode when its pin was evicted
         and a newer turn may have re-pinned the shared record mid-resolve."""
         platform, source, is_subagent = self._session(session_id)
-        mode, _explicit = _mode_override or self._mode_for(session_id)
+        mode = (_mode_override[0] if _mode_override else None) or self._mode_for(session_id)
         if not should_notify(session_id, self._gate_platform(session_id, platform), kind, mode):
             return
         keys = self._keys_or_none()
@@ -307,7 +326,7 @@ class HermexPush:
             self._arm_flush()
             return
         platform, source, is_subagent = self._session(snapshot.session_id)
-        mode, _explicit = _mode_override or self._mode_for(snapshot.session_id)
+        mode = (_mode_override[0] if _mode_override else None) or self._mode_for(snapshot.session_id)
         if not should_notify(snapshot.session_id, self._gate_platform(snapshot.session_id, platform),
                              None, mode):
             return
@@ -526,6 +545,7 @@ class HermexPush:
                     child = _blank_session()
                     self._sessions.remember(child_session_id, child)
                 child["subagent"] = True
+                child["parent"] = parent_session_id or ""
                 # Migration-guarded inheritance (host convention for changed defaults): only an
                 # explicitly set notify_cron gates delegated children as automation. Unset keeps
                 # 0.7.3 behavior — children of cron jobs push — so upgrading changes nothing

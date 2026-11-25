@@ -3,7 +3,7 @@ import types
 
 import pytest
 
-from hermex_push.hooks import HermexPush, bot_name_for
+from hermex_push.hooks import HermexPush, bot_name_for, MAX_TRACKED_SESSIONS
 from hermex_push.privacy import unseal
 
 
@@ -633,12 +633,8 @@ def _fake_host_config(monkeypatch, mode):
     cfg = {"plugins": {"entries": {"hermex-push": {"settings": {"notify_cron": mode}}}}}
     config_mod = types.ModuleType("hermes_cli.config")
     config_mod.load_config_readonly = lambda: cfg
-    state_mod = types.ModuleType("hermes_cli.plugins_state")
-    state_mod._plugin_settings_entry = lambda config, plugin_id: (
-        (config.get("plugins", {}).get("entries", {}) or {}).get(plugin_id))
     monkeypatch.setitem(sys.modules, "hermes_cli", types.ModuleType("hermes_cli"))
     monkeypatch.setitem(sys.modules, "hermes_cli.config", config_mod)
-    monkeypatch.setitem(sys.modules, "hermes_cli.plugins_state", state_mod)
 
 
 def _default_push(keys, sender):
@@ -679,7 +675,7 @@ def test_evicted_off_mode_session_still_silences_its_failure(keys, sender, monke
     _fake_host_config(monkeypatch, "off")
     push = _default_push(keys, sender)
     push.pre_llm_call(session_id="local-victim", platform="cron")
-    for i in range(4096):
+    for i in range(MAX_TRACKED_SESSIONS):
         push.pre_llm_call(session_id=f"flood-{i}", platform="cron")
     push.on_session_end(session_id="local-victim", completed=False, interrupted=False, failed=True,
                         turn_id="t", turn_exit_reason="boom", platform="cron")
@@ -700,6 +696,7 @@ def test_the_resolver_never_runs_on_flush_or_drain_threads(keys, sender):
                       notify_cron=resolver, now=lambda: clock["now"], schedule=lambda d, f: None)
     push.pre_llm_call(session_id="local-1f7a8d60", platform="cron")
     push.pre_tool_call(tool_name="terminal", session_id="local-1f7a8d60")  # held update
+    push.pre_tool_call(tool_name="terminal", session_id="never-pinned")  # no pre_llm_call pin
     flush = threading.Thread(target=push.flush_progress, name="flush-sim")
     flush.start(); flush.join()
     drain = threading.Thread(target=push._progress_answered, args=("local-1f7a8d60", "no_activity"),
@@ -839,7 +836,7 @@ def test_seal_keeps_its_own_mode_when_a_new_turn_pins_mid_resolve(keys, sender):
     push = HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
                       notify_cron=resolver, schedule=lambda d, f: None)
     push.pre_llm_call(session_id="victim", platform="cron")
-    for i in range(4096):
+    for i in range(MAX_TRACKED_SESSIONS):
         push.pre_llm_call(session_id=f"flood-{i}", platform="cron")
     phase["name"] = "seal"
     end = threading.Thread(target=push.on_session_end, kwargs=dict(
@@ -857,7 +854,7 @@ def test_seal_keeps_its_own_mode_when_a_new_turn_pins_mid_resolve(keys, sender):
 def test_orphan_child_under_explicit_off_fails_closed(push_with, sender):
     push = push_with("off")
     push.pre_llm_call(session_id="parent", platform="cron")
-    for i in range(4096):
+    for i in range(MAX_TRACKED_SESSIONS):
         push.pre_llm_call(session_id=f"flood-{i}", platform="cron")
     push.subagent_start(parent_session_id="parent", child_session_id="child-1")
     run_turn(push, session_id="child-1", platform="subagent")
@@ -868,8 +865,36 @@ def test_orphan_child_unset_keeps_todays_push(push_with, sender):
     # REGRESSION-GUARD for zero-change: unset never gates an orphaned child.
     push = push_with(None)
     push.pre_llm_call(session_id="parent", platform="cron")
-    for i in range(4096):
+    for i in range(MAX_TRACKED_SESSIONS):
         push.pre_llm_call(session_id=f"flood-{i}", platform="cron")
     push.subagent_start(parent_session_id="parent", child_session_id="child-1")
     run_turn(push, session_id="child-1", platform="subagent")
+    assert [e["kind"] for e in notifications(sender)] == ["reply"]
+
+
+def test_lineage_rederived_when_parent_returns_after_spawn_eviction(push_with, sender):
+    # The parent was evicted at spawn (errors mode: no fail-closed marker), then tracked again
+    # by its own next turn; the child's gate re-derives the lineage lazily.
+    push = push_with("errors")
+    push.pre_llm_call(session_id="parent", platform="cron")
+    for i in range(MAX_TRACKED_SESSIONS):
+        push.pre_llm_call(session_id=f"flood-{i}", platform="cron")
+    push.subagent_start(parent_session_id="parent", child_session_id="child-1")
+    push.pre_llm_call(session_id="parent", platform="cron")  # parent tracked again
+    run_turn(push, session_id="child-1", platform="subagent")
+    assert notifications(sender) == []
+
+
+def test_evicted_child_record_is_a_documented_bounded_memory_boundary(push_with, sender):
+    # REGRESSION-GUARD for the README caveat: a child whose WHOLE record is evicted before its
+    # turn ends loses its lineage; the rebuilt record gates on its own subagent platform.
+    push = push_with("off")
+    push.pre_llm_call(session_id="parent", platform="cron")
+    push.subagent_start(parent_session_id="parent", child_session_id="child-1")
+    push.pre_llm_call(session_id="child-1", platform="subagent")
+    for i in range(MAX_TRACKED_SESSIONS):
+        push.pre_llm_call(session_id=f"flood-{i}", platform="cron")
+    push.post_llm_call(session_id="child-1", user_message="q", assistant_response="Done.",
+                       platform="subagent")
+    push.on_session_end(session_id="child-1", completed=True, turn_id="t", platform="subagent")
     assert [e["kind"] for e in notifications(sender)] == ["reply"]

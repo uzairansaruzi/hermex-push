@@ -196,6 +196,18 @@ def test_a_dashboard_whose_python_is_gone_is_refused_before_anything_stops(monke
     assert timers == [] and calls == []
 
 
+def test_notify_cron_schema_choices_survive_yaml_11():
+    # BEHAVIOR-RED on base (KeyError: no config_schema). PyYAML is YAML 1.1: unquoted `off`
+    # parses as False, which would make strict-off unselectable in the settings picker.
+    import yaml
+    from hermex_push.hooks import NOTIFY_CRON_MODES
+    manifest = yaml.safe_load((Path(__file__).resolve().parents[1] / "plugin.yaml").read_text())
+    schema = manifest["config_schema"]["notify_cron"]
+    assert schema["choices"] == ["off", "errors", "all"]
+    assert set(schema["choices"]) == set(NOTIFY_CRON_MODES)
+    assert schema["default"] == "errors"
+
+
 def test_restart_needs_the_dashboard_sign_in(monkeypatch):
     """Against the real dashboard, when hermes-agent is importable: its auth middleware answers
     401 before the route runs, on a loopback bind and behind the password gate alike."""

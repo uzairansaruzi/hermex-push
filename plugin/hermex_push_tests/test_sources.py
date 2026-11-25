@@ -37,6 +37,9 @@ def test_automation_platforms_skip_replies_but_keep_failures():
     assert should_notify("s1", "webui", "turn_error")
 
 
+# notify_cron mode matrix. Red/green legend (see test_hooks.py): the mode-parametrized cells
+# are SIGNATURE-RED on base (new kwarg); test_the_default_mode_is_todays_gate is a
+# REGRESSION-GUARD, green before and after by design.
 MODES = ("off", "errors", "all")
 KINDS = (None, "reply", "turn_error", "clarify", "approval")
 
@@ -93,7 +96,8 @@ def test_legacy_id_on_an_automation_platform_uses_the_platform_branch():
 
 
 def test_the_default_mode_is_todays_gate():
-    # The protected 0.7.3 assertions, restated without the kwarg: zero change on upgrade.
+    # REGRESSION-GUARD: the protected 0.7.3 assertions, restated without the kwarg — zero
+    # change on upgrade. The one new source test green on base, by design.
     assert not should_notify("local-1f7a8d60", "cron")
     assert not should_notify("local-1f7a8d60", "cron", "reply")
     assert should_notify("local-1f7a8d60", "cron", "turn_error")

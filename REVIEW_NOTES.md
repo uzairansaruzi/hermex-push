@@ -29,17 +29,18 @@ plugin setting under `plugins.entries.hermex-push.settings.notify_cron`:
   legacy note, kanban worker-process note, coverage boundary.
 - **Version 0.8.0** in all four files `test_plugin.py` checks. Re-check the number at PR time.
 
-Diff: 10 files, +527/−21 (≈60 source lines, ≈160 test lines, docs, version).
+Diff vs 2b5ecbf: 13 files, +1385/−37 (≈180 source lines, ≈700 test lines, docs, version,
+plus the two local review artifacts — drop both before any PR).
 
 ## Verification (all run locally, post round-1 fixes)
 
 | Check | Result |
 |---|---|
-| Clean venv suite (feature branch) | **282 passed, 28 skipped** |
+| Clean venv suite (feature branch, rebuilt venv) | **285 passed, 28 skipped** |
 | Clean venv suite (clean main baseline) | 119 passed, 8 skipped |
-| Hermes-env suite (feature branch) | **306 passed, 4 failed + 1 teardown error, 0 skipped** |
+| Hermes-env suite (feature branch) | **309 passed, 4 failed + 1 teardown error, 0 skipped** |
 | Hermes-env suite (clean main, same env) | 123 passed, **identical** 4 failures + 1 error |
-| Red-green: new tests on clean 0.7.3 | **162 failed / 120 passed / 28 skipped** = 157 signature-red TypeErrors + **4 behavior-red AssertionErrors** (kwarg-free config-driven discriminators) + 1 signature-derived AssertionError (scopes test, labeled); 120 green = 119 original + 1 labeled regression guard |
+| Red-green: new tests on clean 0.7.3 | **165 failed / 120 passed / 28 skipped** = 159 signature-red TypeErrors + **4 behavior-red AssertionErrors** (kwarg-free config-driven discriminators) + **1 behavior-red KeyError** (clean-venv manifest schema test) + 1 signature-derived AssertionError (scopes test, labeled); 120 green = 119 original + 1 labeled regression guard |
 
 The 4 hermes-env failures + teardown error are pre-existing (host `.env`/key leakage into
 tmp-home fixtures, documented in PR #37); zero new failures in either environment.
@@ -111,9 +112,30 @@ found five issues round 1 missed:
    wrapper swallowing the constructor TypeError), not a fifth behavioral discriminator.
    Corrected above; test labeled.
 
-**Round 2 — glm-5.4 (zai):** running. Report: `~/.hermes/cache/scratch/review-round2-glm.md`.
+**Round 2 — glm-5.4 (zai): needs-rework on e1e5d6e → ALL ADDRESSED.**
+Its sole blocker was the same YAML 1.1 `off` trap Kimi found (fixed in 4a09023 before this
+report landed). Remaining findings, all fixed:
+- MAJOR (process): the scratch review venv had lost packages (both reviewers hit it).
+  Rebuilt deterministically (uv venv 3.14 + pytest cryptography fastapi httpx pyyaml); all
+  numbers above re-verified with the rebuilt venv.
+- MINOR: reader depended on the private `_plugin_settings_entry` — an upstream rename would
+  silently revert explicit off to failure banners. Now walks `plugins.entries.<id>` directly
+  from `load_config_readonly()` (the docs' plugin-author path); no private import remains.
+- MINOR: README inheritance caveat named the wrong record. Corrected (parent tracked at
+  spawn AND child record surviving its turn); added lazy lineage re-derivation in
+  `_gate_platform` (a parent evicted at spawn but tracked again later still gates the child)
+  with a regression test, plus a test pinning the documented whole-record-eviction boundary.
+- MINOR: red/green legends now in all three test files; the default-mode guard tagged.
+- NITs: `_mode_for` returns the mode string only (callers discarded the flag), docstring
+  corrected; flood tests import MAX_TRACKED_SESSIONS instead of hardcoding 4096; thread-audit
+  test strengthened with a never-pinned session flushed on the simulated timer thread;
+  `default: "errors"` quoted for consistency; plan example quoted. The process-wide warned-set
+  nit is accepted as-is (consistent with the module's other warnings).
+- glm did not reproduce the teardown error (environment-dependent; it appears in our runs and
+  Kimi's, and is identical on clean main).
 
-_(glm results and applied fixes below — pending)_
+**Final state: both round-2 reviewers' findings fully addressed; suites green (modulo the
+four pre-existing host-leak failures identical to clean main).**
 
 ## Deviations from the plan (deliberate)
 

@@ -73,8 +73,8 @@ Declare in plugin.yaml:
 config_schema:
   notify_cron:
     type: str
-    choices: [off, errors, all]
-    default: errors
+    choices: ["off", "errors", "all"]
+    default: "errors"
     label: "Cron & kanban notifications"
     description: >
       Push banners for automation turns (cron and kanban). off: nothing.

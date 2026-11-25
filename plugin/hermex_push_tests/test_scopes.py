@@ -114,6 +114,8 @@ def test_a_failing_push_never_breaks_the_hosts_hooks(served):
     assert manager.invoke_hook("pre_llm_call", session_id="s", platform="tui") == ["host result"]
 
 
+# notify_cron per-profile tests. Red/green legend (see test_hooks.py): the injected-resolver
+# tests are SIGNATURE-RED on base (new kwarg); the default-resolver tests need hermes-agent.
 def run_cron_turn(manager, session_id):
     manager.invoke_hook("pre_llm_call", session_id=session_id, platform="cron")
     manager.invoke_hook("post_llm_call", session_id=session_id, platform="cron", user_message="hi",
