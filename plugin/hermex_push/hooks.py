@@ -166,7 +166,7 @@ def _blank_session() -> dict[str, Any]:
     gate's existing fail-closed branch applies, instead of a remembered platform meeting a
     fallen-back mode pin (which would leak a failure banner under an explicit ``off``)."""
     return {"platform": "", "mode": "errors", "explicit": False, "inherited": "", "subagent": False,
-            "pinned": False, "parent": ""}
+            "pinned": False, "parent": "", "gen": 0}
 
 
 def clarify_question(args: Optional[dict[str, Any]]) -> str:
@@ -400,17 +400,30 @@ class HermexPush:
 
     def pre_llm_call(self, *, session_id: str = "", platform: str = "", **_: Any) -> None:
         try:
+            # Claim a generation BEFORE resolving: the host runs this hook in an abandonable
+            # timeout worker, so a slow stale worker must not overwrite a newer turn's pin.
+            with self._lock:
+                record = self._sessions.get(session_id)
+                if record is None:
+                    record = _blank_session()
+                record["gen"] += 1
+                gen = record["gen"]
+                self._sessions.remember(session_id, record)
             # Resolve on the calling (scoped hook) thread, outside the lock: the host's config
             # reader is profile-scope-aware and file-signature-cached. The pin then governs every
             # banner and progress event of this turn, including flushes on the unscoped timer.
             raw = self._notify_cron()
             mode = raw if raw in NOTIFY_CRON_MODES else "errors"
             with self._lock:
-                first_sight = self._remember_platform(session_id, platform)
                 record = self._sessions.get(session_id)
-                if record is not None:
-                    record["mode"], record["explicit"] = mode, raw is not None
-                    record["pinned"] = True
+                if record is None or record["gen"] != gen:
+                    return  # a newer turn owns this session; the stale worker drops out
+                first_sight = not record["platform"] and bool(platform)
+                if platform:
+                    record["platform"] = platform
+                record["mode"], record["explicit"] = mode, raw is not None
+                record["pinned"] = True
+                self._sessions.remember(session_id, record)
                 self._reply_by_session.pop(session_id, None)
                 snapshot = self._progress.turn_started(session_id, self._now())
             if first_sight:  # ids and platform only, never content

@@ -36,11 +36,11 @@ plus the two local review artifacts — drop both before any PR).
 
 | Check | Result |
 |---|---|
-| Clean venv suite (feature branch, rebuilt venv) | **285 passed, 28 skipped** |
+| Clean venv suite (feature branch, rebuilt venv) | **287 passed, 28 skipped** |
 | Clean venv suite (clean main baseline) | 119 passed, 8 skipped |
-| Hermes-env suite (feature branch) | **309 passed, 4 failed + 1 teardown error, 0 skipped** |
+| Hermes-env suite (feature branch) | **311 passed, 4 failed + 1 teardown error, 0 skipped** |
 | Hermes-env suite (clean main, same env) | 123 passed, **identical** 4 failures + 1 error |
-| Red-green: new tests on clean 0.7.3 | **165 failed / 120 passed / 28 skipped** = 159 signature-red TypeErrors + **4 behavior-red AssertionErrors** (kwarg-free config-driven discriminators) + **1 behavior-red KeyError** (clean-venv manifest schema test) + 1 signature-derived AssertionError (scopes test, labeled); 120 green = 119 original + 1 labeled regression guard |
+| Red-green: new tests on clean 0.7.3 | **167 failed / 120 passed / 28 skipped** = 161 signature-red TypeErrors + **4 behavior-red AssertionErrors** (kwarg-free config-driven discriminators) + **1 behavior-red KeyError** (clean-venv manifest schema test) + 1 signature-derived AssertionError (scopes test, labeled); 120 green = 119 original + 1 labeled regression guard |
 
 The 4 hermes-env failures + teardown error are pre-existing (host `.env`/key leakage into
 tmp-home fixtures, documented in PR #37); zero new failures in either environment.
@@ -137,11 +137,25 @@ report landed). Remaining findings, all fixed:
 **Final state: both round-2 reviewers' findings fully addressed; suites green (modulo the
 four pre-existing host-leak failures identical to clean main).**
 
-**Round 3 — attempted 2026-11-25, SKIPPED (Caleb's call).** Spawned meta/muse-wonder-1.0 and
-google/gemini-4-carbon (both commandcode) against 81e3c34; both returned HTTP 403
-MODEL_NOT_IN_PLAN (Muse Wonder needs Max+, Gemini 4 Carbon needs Pro+; the current plan covers
-neither). No review produced, no code changed. Caleb will select new models if he wants a
-third pass. Prompts preserved at scratch/review-round3-{muse,gemini}-prompt.md.
+**Round 3 — muse-wonder / gemini-4-carbon attempted 2026-11-25, plan-gated (403
+MODEL_NOT_IN_PLAN: Max+ / Pro+ respectively); skipped per Caleb. Re-run with gpt-5.6-sol
+(commandcode) at Caleb's selection.**
+
+**Round 3 — gpt-5.6-sol: needs-rework → FIXED.** Re-verified both suites and all prior-round
+fixes, then found one major everyone missed:
+1. MAJOR: a stale `pre_llm_call` worker can overwrite a newer turn's pin. The host runs the
+   hook in an abandonable timeout worker (plugins_dispatch.py); a slow resolver finishing
+   after a newer turn pinned its mode replaced that pin — sol's probe made a reply escape an
+   explicit off. Fixed: per-session generation token claimed under the lock BEFORE resolving;
+   the commit drops out if the generation moved on. Deterministic two-direction regression
+   test (stale=all/fresh=off and stale=off/fresh=all). Sol's own probe re-run against the fix:
+   `events: []`, `stored mode: off` (was `[progress done, reply]` / `all`).
+2. MINOR: NOTIFY_CRON_PLAN.md / REVIEW_NOTES.md sit in the diff. Disposition: deliberate —
+   Caleb asked for everything staged locally for his review; both are documented drop-before-PR
+   artifacts (see below). No code change.
+
+**Final state: three review rounds (five model passes) fully addressed; suites green modulo
+the four pre-existing host-leak failures identical to clean main.**
 
 ## Deviations from the plan (deliberate)
 

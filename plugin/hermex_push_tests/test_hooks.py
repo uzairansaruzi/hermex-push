@@ -898,3 +898,33 @@ def test_evicted_child_record_is_a_documented_bounded_memory_boundary(push_with,
                        platform="subagent")
     push.on_session_end(session_id="child-1", completed=True, turn_id="t", platform="subagent")
     assert [e["kind"] for e in notifications(sender)] == ["reply"]
+
+
+@pytest.mark.parametrize(("stale_mode", "fresh_mode", "expected"), [("all", "off", 0), ("off", "all", 1)])
+def test_stale_pre_llm_call_worker_cannot_overwrite_a_newer_turns_pin(keys, sender, stale_mode, fresh_mode, expected):
+    # SIGNATURE-RED on base (kwarg). The host runs pre_llm_call in an abandonable timeout
+    # worker: a slow stale resolver must not replace the pin a newer turn already committed.
+    import threading
+    phase = {"name": "stale"}
+    started = threading.Event()
+    release = threading.Event()
+
+    def resolver():
+        if phase["name"] == "stale":
+            started.set()
+            release.wait(5)
+            return stale_mode
+        return fresh_mode
+
+    push = HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
+                      notify_cron=resolver, schedule=lambda d, f: None)
+    old = threading.Thread(target=push.pre_llm_call, kwargs=dict(session_id="s", platform="cron"))
+    old.start()
+    assert started.wait(5)
+    phase["name"] = "fresh"
+    push.pre_llm_call(session_id="s", platform="cron")  # newer turn commits its own pin
+    release.set()
+    old.join(5)  # stale worker finishes late; it must drop out
+    push.post_llm_call(session_id="s", user_message="q", assistant_response="Done.", platform="cron")
+    push.on_session_end(session_id="s", completed=True, turn_id="t", platform="cron")
+    assert len(notifications(sender)) == expected
