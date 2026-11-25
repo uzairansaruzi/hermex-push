@@ -218,8 +218,9 @@ narrows that:
 - A reply the agent marked `[SILENT]` never pushes, in every mode. Progress is not
   silence-gated: under `all`, even a silent turn emits its running→done Live Activity updates.
 - The setting is per-profile and applies at the next turn; it is pinned for the turn in
-  progress. When hand-editing `config.yaml`, quote the value — `notify_cron: "off"` — because
-  the host parses YAML 1.1, where unquoted `off`/`no` are booleans, not the expected string.
+  progress. When hand-editing `config.yaml`, prefer quotes — `notify_cron: "off"`. The host
+  parses YAML 1.1, where unquoted `off`/`no` are booleans; the reader maps that boolean to
+  `off`, but `true`/`yes` are invalid and fall back to `errors`.
   `clarify`/`approval` banners pass under `all` for completeness — automation runs
   unattended, so those paths rarely fire.
 - Delegated children of an automation session inherit the gate only when `notify_cron` is

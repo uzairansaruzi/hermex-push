@@ -36,11 +36,11 @@ plus the two local review artifacts — drop both before any PR).
 
 | Check | Result |
 |---|---|
-| Clean venv suite (feature branch, rebuilt venv) | **289 passed, 28 skipped** |
+| Clean venv suite (feature branch, rebuilt venv) | **293 passed, 30 skipped** |
 | Clean venv suite (clean main baseline) | 119 passed, 8 skipped |
-| Hermes-env suite (feature branch) | **313 passed, 4 failed + 1 teardown error, 0 skipped** |
+| Hermes-env suite (feature branch) | **319 passed, 4 failed + 1 teardown error, 0 skipped** |
 | Hermes-env suite (clean main, same env) | 123 passed, **identical** 4 failures + 1 error |
-| Red-green: new tests on clean 0.7.3 | **169 failed / 120 passed / 28 skipped** = 163 signature-red TypeErrors + **4 behavior-red AssertionErrors** (kwarg-free config-driven discriminators) + **1 behavior-red KeyError** (clean-venv manifest schema test) + 1 signature-derived AssertionError (scopes test, labeled); 120 green = 119 original + 1 labeled regression guard |
+| Red-green: new tests on clean 0.7.3 | **173 failed / 120 passed / 30 skipped** = 167 signature-red TypeErrors + **4 behavior-red AssertionErrors** (kwarg-free config-driven discriminators) + **1 behavior-red KeyError** (clean-venv manifest schema test) + 1 signature-derived AssertionError (scopes test, labeled); 120 green = 119 original + 1 labeled regression guard |
 
 The 4 hermes-env failures + teardown error are pre-existing (host `.env`/key leakage into
 tmp-home fixtures, documented in PR #37); zero new failures in either environment.
@@ -166,9 +166,33 @@ the stale-worker test now covers the eviction scenario in both mode directions (
 Sol's ABA probe re-run: unique token 4098, `events: []`, pin intact. No other new material
 issue; first-sight logging, seal re-resolution, eviction cases, thread expectations all pass.
 
-**Round 4 — grok-4.7 (xai-oauth):** running. Report: scratch/review-round4-grok.md.
+**Round 4 — grok-4.7 (xai-oauth): needs-rework → ALL FIXED.** Reviewed tip f1f363a (the ABA
+fix landed mid-pass; grok verified it holds). Found two majors in the abandon window plus a
+minor:
+1. MAJOR: the generation guard only dropped stale workers when a NEWER claim existed — but
+   the host suppresses a timed-out pre_llm_call for 60s, so post_llm_call/on_session_end can
+   move the turn on with no new claim. A same-token stale commit then popped the captured
+   reply (interactive reply banners lost — a zero-change regression), resurrected Live
+   Activity after the seal, or overwrote the seal's pin. Fixed: per-record epoch bumped by
+   post_llm_call and on_session_end under the lock; the commit drops on gen OR epoch mismatch;
+   platform stored and reply popped at CLAIM time (0.7.3 timing). Deterministic regression
+   tests for the reply-steal and the resurrection; grok's probes re-run: reply preserved, no
+   late running, seal pin intact.
+2. MAJOR: an uncommitted parent record (claim inserted, pin not yet committed — the
+   production order for an abandoned pre_llm_call) was present-but-not-explicit, so neither
+   inheritance nor the orphan fail-closed ran and the child pushed under explicit off.
+   Fixed: platform stored at claim; subagent_start re-resolves on its caller thread
+   (unbounded) for a present-but-unresolved automation parent; non-None inherits, None keeps
+   0.7.3. Blocked-resolver regression tests in both off and unset directions; grok's probe
+   re-run: child silent under off.
+3. MINOR: hand-edited unquoted `notify_cron: off` parses as YAML 1.1 False and normalized to
+   errors — the failure banners the user tried to stop. Fixed: reader maps False → off (the
+   host coerces this spelling elsewhere: approval_context, cli_init_mixin); True stays
+   invalid. This overrides round-2 kimi's "documentation only" recommendation — grok's
+   host-precedent argument wins; README reworded. Boolean regression tests.
 
-_(grok results below — pending)_
+**Final state: four review rounds (seven model passes) fully addressed; suites green modulo
+the four pre-existing host-leak failures identical to clean main.**
 
 ## Deviations from the plan (deliberate)
 

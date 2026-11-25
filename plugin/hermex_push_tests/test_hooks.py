@@ -936,3 +936,127 @@ def test_stale_pre_llm_call_worker_cannot_overwrite_a_newer_turns_pin(keys, send
     push.post_llm_call(session_id="s", user_message="q", assistant_response="Done.", platform="cron")
     push.on_session_end(session_id="s", completed=True, turn_id="t", platform="cron")
     assert len(notifications(sender)) == expected
+
+
+def test_stale_commit_after_post_llm_call_does_not_steal_the_reply(keys, sender):
+    # SIGNATURE-RED on base (kwarg). The host suppresses a timed-out pre_llm_call for 60s, so
+    # no newer claim may arrive: the epoch bump at post_llm_call must drop the stale commit
+    # before it pops the captured reply (0.7.3 popped at claim time, before any slow work).
+    import threading
+    phase = {"name": "stale"}
+    started = threading.Event()
+    release = threading.Event()
+
+    def resolver():
+        if phase["name"] == "stale":
+            started.set()
+            release.wait(5)
+        return "errors"
+
+    push = HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
+                      notify_cron=resolver, schedule=lambda d, f: None)
+    old = threading.Thread(target=push.pre_llm_call, kwargs=dict(session_id="s", platform="desktop"))
+    old.start()
+    assert started.wait(5)
+    phase["name"] = "fresh"
+    push.post_llm_call(session_id="s", user_message="q", assistant_response="Done.", platform="desktop")
+    release.set()
+    old.join(5)  # stale commit lands after post; the epoch moved, so it must drop out
+    push.on_session_end(session_id="s", completed=True, turn_id="t", platform="desktop")
+    assert [e["kind"] for e in notifications(sender)] == ["reply"]
+
+
+def test_stale_commit_after_seal_does_not_resurrect_progress(keys, sender):
+    # SIGNATURE-RED on base (kwarg). A commit landing after on_session_end must not call
+    # turn_started on an ended turn (Live Activity resurrection) nor overwrite the seal's pin.
+    import threading
+    phase = {"name": "stale"}
+    started = threading.Event()
+    release = threading.Event()
+
+    def resolver():
+        if phase["name"] == "stale":
+            started.set()
+            release.wait(5)
+        return "errors"
+
+    push = HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
+                      notify_cron=resolver, schedule=lambda d, f: None)
+    old = threading.Thread(target=push.pre_llm_call, kwargs=dict(session_id="s", platform="desktop"))
+    old.start()
+    assert started.wait(5)
+    phase["name"] = "fresh"
+    push.post_llm_call(session_id="s", user_message="q", assistant_response="Done.", platform="desktop")
+    push.on_session_end(session_id="s", completed=True, turn_id="t", platform="desktop")
+    release.set()
+    old.join(5)
+    assert [e["kind"] for e in notifications(sender)] == ["reply"]
+    # No activity ever started (the pre worker was abandoned), so nothing ends either; the
+    # stale commit must not resurrect a late "running" after the seal.
+    assert [e["status"] for _, e in sender.events if e["kind"] == "progress"] == []
+
+
+def test_uncommitted_automation_parent_still_gates_child_under_off(keys, sender):
+    # SIGNATURE-RED on base (kwarg). Production order for an abandoned pre_llm_call: the claim
+    # inserts a blank parent record, subagent_start runs before the pin commits. The spawn must
+    # re-resolve on its caller thread so explicit off gates the child anyway.
+    import threading
+    phase = {"name": "parent"}
+    started = threading.Event()
+    release = threading.Event()
+
+    def resolver():
+        if phase["name"] == "parent":
+            started.set()
+            release.wait(5)
+        return "off"
+
+    push = HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
+                      notify_cron=resolver, schedule=lambda d, f: None)
+    parent = threading.Thread(target=push.pre_llm_call, kwargs=dict(session_id="parent", platform="cron"))
+    parent.start()
+    assert started.wait(5)
+    phase["name"] = "spawn"
+    push.subagent_start(parent_session_id="parent", child_session_id="child-1")
+    run_turn(push, session_id="child-1", platform="subagent")
+    assert sender.events == []
+    release.set()
+    parent.join(5)
+
+
+def test_uncommitted_parent_unset_keeps_todays_push(keys, sender):
+    # REGRESSION-GUARD for zero-change: unset never gates a child, even mid-resolution.
+    import threading
+    phase = {"name": "parent"}
+    started = threading.Event()
+    release = threading.Event()
+
+    def resolver():
+        if phase["name"] == "parent":
+            started.set()
+            release.wait(5)
+        return None
+
+    push = HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
+                      notify_cron=resolver, schedule=lambda d, f: None)
+    parent = threading.Thread(target=push.pre_llm_call, kwargs=dict(session_id="parent", platform="cron"))
+    parent.start()
+    assert started.wait(5)
+    phase["name"] = "spawn"
+    push.subagent_start(parent_session_id="parent", child_session_id="child-1")
+    run_turn(push, session_id="child-1", platform="subagent")
+    assert [e["kind"] for e in notifications(sender)] == ["reply"]
+    release.set()
+    parent.join(5)
+
+
+@pytest.mark.parametrize(("raw", "expected"), [(False, "off"), (True, "errors")])
+def test_notify_cron_reader_yaml11_booleans(monkeypatch, raw, expected):
+    # Unquoted off/no parse as False under the host's YAML 1.1 loader; honor that intent.
+    # true/yes have no mode and stay on the invalid path.
+    pytest.importorskip("hermes_cli.plugins_state")
+    import hermex_push.hooks as hooks_mod
+    monkeypatch.setattr(hooks_mod, "_WARNED_NOTIFY_CRON_VALUES", set())
+    cfg = {"plugins": {"entries": {"hermex-push": {"settings": {"notify_cron": raw}}}}}
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: cfg)
+    assert hooks_mod.notify_cron_from_config() == expected
