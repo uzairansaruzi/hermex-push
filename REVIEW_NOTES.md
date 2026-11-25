@@ -137,6 +137,12 @@ report landed). Remaining findings, all fixed:
 **Final state: both round-2 reviewers' findings fully addressed; suites green (modulo the
 four pre-existing host-leak failures identical to clean main).**
 
+**Round 3 — attempted 2026-11-25, SKIPPED (Caleb's call).** Spawned meta/muse-wonder-1.0 and
+google/gemini-4-carbon (both commandcode) against 81e3c34; both returned HTTP 403
+MODEL_NOT_IN_PLAN (Muse Wonder needs Max+, Gemini 4 Carbon needs Pro+; the current plan covers
+neither). No review produced, no code changed. Caleb will select new models if he wants a
+third pass. Prompts preserved at scratch/review-round3-{muse,gemini}-prompt.md.
+
 ## Deviations from the plan (deliberate)
 
 - Missing-record fallback is `("errors", False)` without resolution (zero-change for a
