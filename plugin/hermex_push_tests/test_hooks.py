@@ -1219,3 +1219,61 @@ def test_pinned_seal_snapshots_mode_before_progress_io(keys, sender):
     release.set()
     seal.join(5)
     assert notifications(sender) == []
+
+
+# -- round-5 regressions (glm-5.4 reproduction panel) ----------------------------------------
+
+
+@pytest.mark.parametrize(("first", "second", "expected", "failed"), [
+    ("all", "off", 0, False), ("off", "all", 1, False), ("errors", "off", 0, True),
+])
+def test_turn_without_a_claim_re_resolves_at_seal(keys, sender, first, second, expected, failed):
+    # SIGNATURE-RED on base (kwarg). glm F1: the host can SKIP pre_llm_call entirely (60s
+    # suppression after a timeout), so no claim invalidates the old pin. The seal must compare
+    # the pin's turn, not just `pinned`, and re-resolve the CURRENT config. Thread-free.
+    phase = {"name": "t1"}
+
+    def resolver():
+        return first if phase["name"] == "t1" else second
+
+    push = HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
+                      notify_cron=resolver, schedule=lambda d, f: None)
+    run_turn(push, session_id="s", platform="cron")  # turn 1 claims and pins `first`
+    sender.events.clear()
+    phase["name"] = "t2"
+    # turn 2: NO pre_llm_call (host suppressed it)
+    push.post_llm_call(session_id="s", user_message="q", assistant_response="Done.", platform="cron")
+    push.on_session_end(session_id="s", completed=not failed, failed=failed,
+                        turn_id="t2", turn_exit_reason="boom", platform="cron")
+    assert len(notifications(sender)) == expected
+
+
+def test_cron_child_running_under_all_arrives_via_the_commit(push_with, sender):
+    # glm prediction (a): claim_emitted must gate on the EFFECTIVE platform, else a cron child
+    # under all loses its first running (claim emit suppressed by the inherited gate, commit
+    # emit skipped). The commit must deliver it.
+    push = push_with("all")
+    push.pre_llm_call(session_id="parent", platform="cron")
+    push.subagent_start(parent_session_id="parent", child_session_id="child-1")
+    run_turn(push, session_id="child-1", platform="subagent")
+    child_progress = [e["status"] for _, e in sender.events
+                      if e["kind"] == "progress" and e["session_id"] == "child-1"]
+    assert child_progress == ["running", "done"]
+    assert [e["kind"] for e in notifications(sender) if e["session_id"] == "child-1"] == ["reply"]
+
+
+def test_orphan_child_claim_defers_running_under_a_flipped_off(keys, sender):
+    # glm prediction (b): spawn saw no parent under errors (no marker); config flips to off
+    # before the child's first claim. The claim must defer the orphan's running to the commit,
+    # which gates it under the resolved off — no transient leak.
+    phase = {"name": "spawn"}
+
+    def resolver():
+        return "errors" if phase["name"] == "spawn" else "off"
+
+    push = HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
+                      notify_cron=resolver, schedule=lambda d, f: None)
+    push.subagent_start(parent_session_id="ghost", child_session_id="child-1")
+    phase["name"] = "child"
+    run_turn(push, session_id="child-1", platform="subagent")
+    assert sender.events == []

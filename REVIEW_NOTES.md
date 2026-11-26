@@ -36,11 +36,15 @@ plus the two local review artifacts — drop both before any PR).
 
 | Check | Result |
 |---|---|
-| Clean venv suite (feature branch, rebuilt venv) | **301 passed, 30 skipped** |
+| Clean venv suite (feature branch, rebuilt venv) | **306 passed, 30 skipped** |
 | Clean venv suite (clean main baseline) | 119 passed, 8 skipped |
-| Hermes-env suite (feature branch) | **327 passed, 4 failed + 1 teardown error, 0 skipped** |
+| Hermes-env suite (feature branch) | **332 passed, 4 failed + 1 teardown error, 0 skipped** |
 | Hermes-env suite (clean main, same env) | 123 passed, **identical** 4 failures + 1 error |
-| Red-green: new tests on clean 0.7.3 | **181 failed / 120 passed / 30 skipped** = 175 signature-red TypeErrors + **4 behavior-red AssertionErrors** (kwarg-free config-driven discriminators) + **1 behavior-red KeyError** (clean-venv manifest schema test) + 1 signature-derived AssertionError (scopes test, labeled); 120 green = 119 original + 1 labeled regression guard |
+| Red-green: new tests on clean 0.7.3 | **186 failed / 120 passed / 30 skipped** = 180 signature-red TypeErrors + **4 behavior-red AssertionErrors** (kwarg-free config-driven discriminators) + **1 behavior-red KeyError** (clean-venv manifest schema test) + 1 signature-derived AssertionError (scopes test, labeled); 120 green = 119 original + 1 labeled regression guard |
+
+Hermes-env interpreter note (glm caught this): the PM environment named in earlier briefs
+(3523bd86…) was pruned mid-panel; the active env per the install's facts.json is
+`ccb991a93e7c48e8af98386c7ed7998b`. All final hermes-env numbers use it.
 
 The 4 hermes-env failures + teardown error are pre-existing (host `.env`/key leakage into
 tmp-home fixtures, documented in PR #37); zero new failures in either environment.
@@ -241,9 +245,31 @@ already fixed in 0c94b0a, grok's proposed fix shape matches. NEW finding plus ha
 grok's hunt probe retargeted at the live code: abandoned re-pin suppressed under off,
 failed-turn twin suppressed, desktop running restored, orphan seal replies 0.
 
-**glm-5.4:** running. Report: scratch/review-round5-glm.md.
+**glm-5.4 (zai): approve-with-changes on bb1fe03 → ALL ADDRESSED.** Most rigorous pass:
+15-scenario differential probe vs 0.7.3 with decrypted previews (0 differing at default),
+all prior probes reproduced, archive-based review after detecting the moving tree. F2-F4
+independently reproduced kimi's findings (already fixed; glm verified the in-flight patch
+covers them). NEW:
+1. F1 (Low, new): when the host SKIPS pre_llm_call entirely (60s suppression after a
+   timeout, or 3 abandoned workers), no claim invalidates the old pin, so a previous turn's
+   pin governs the seal — config all→off leaks turn 2's reply, thread-free. Fixed: pins are
+   stamped with a per-record turn counter (`pin_turn`); the seal increments `turn` and
+   re-resolves whenever `pin_turn != turn` — covers abandoned claims AND skipped claims.
+   Thread-free regression in both directions plus a failed cell.
+2. Two unverified predictions about the claim-time emit, both confirmed and hardened:
+   (a) claim_emitted now gates on the EFFECTIVE platform (a cron child under all keeps its
+   running via the commit); (b) an orphan whose lineage was never observed defers its claim
+   emit to the commit, so a config flip cannot leak a transient running under off.
+   Regressions for both.
+glm's probe3 retargeted at the live code: skipped-claim turn silenced, seal re-resolved
+(phases ['t1','seal']); probe1 differential: 15 scenarios, 0 differing from 0.7.3.
+Also caught the pruned hermes-env interpreter (see note above).
 
-_(glm results below — pending)_
+**ROUND 5 COMPLETE. Panel: qwen approve, sol approve, kimi 3 findings fixed, grok 1 new +
+hardening fixed, glm 1 new + 2 predictions fixed. Five model passes, every finding
+reproduced by its reporter and re-verified after the fix. Suites green modulo the four
+pre-existing host-leak failures identical to clean main; default behavior byte-equivalent
+to 0.7.3 across glm's 15-scenario differential.**
 
 ## Deviations from the plan (deliberate)
 

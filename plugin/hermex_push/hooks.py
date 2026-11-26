@@ -170,7 +170,8 @@ def _blank_session() -> dict[str, Any]:
     gate's existing fail-closed branch applies, instead of a remembered platform meeting a
     fallen-back mode pin (which would leak a failure banner under an explicit ``off``)."""
     return {"platform": "", "mode": "errors", "explicit": False, "inherited": "", "subagent": False,
-            "pinned": False, "parent": "", "gen": 0, "epoch": 0, "lineage_seen": False}
+            "pinned": False, "parent": "", "gen": 0, "epoch": 0, "lineage_seen": False,
+            "turn": 0, "pin_turn": -1}
 
 
 def clarify_question(args: Optional[dict[str, Any]]) -> str:
@@ -458,9 +459,14 @@ class HermexPush:
                 self._reply_by_session.pop(session_id, None)
                 # Progress state at claim time (0.7.3 timing): an abandoned resolve must not cost
                 # the turn its Live Activity. Interactive running goes out now; automation
-                # running is deferred to the commit, which knows the resolved mode.
+                # running is deferred to the commit, which knows the resolved mode. Gate on the
+                # EFFECTIVE platform (a cron child defers), and defer an orphan whose lineage was
+                # never observed so a config flip cannot leak its running under off.
                 snapshot = self._progress.turn_started(session_id, self._now())
-                claim_emitted = should_notify(session_id, platform, None, "errors")
+                gate = self._gate_platform(session_id, platform)
+                defer_orphan = (record["subagent"] and record["parent"] and not record["inherited"]
+                                and not record["lineage_seen"])
+                claim_emitted = not defer_orphan and should_notify(session_id, gate, None, "errors")
             if first_sight:  # ids and platform only, never content
                 logger.info("hermex-push: session %s platform=%r source=%s", session_id, platform,
                             coarse_source(platform))
@@ -476,6 +482,7 @@ class HermexPush:
                     return  # stale worker: a newer turn claimed, or this turn already moved on
                 record["mode"], record["explicit"] = mode, raw is not None
                 record["pinned"] = True
+                record["pin_turn"] = record["turn"]  # this pin belongs to the current turn
                 self._sessions.remember(session_id, record)
             if not claim_emitted:
                 self._emit_progress(snapshot)
@@ -503,17 +510,19 @@ class HermexPush:
             with self._lock:
                 self._remember_platform(session_id, platform)
                 record = self._sessions.get(session_id)
+                current_turn = record["turn"] if record is not None else 0
+                # A pin belongs to the turn that committed it. The host can skip pre_llm_call
+                # entirely (60s suppression after a timeout), so a stale pin from an earlier
+                # turn must not govern this seal: compare the pin's turn, not just `pinned`.
+                needs_pin = record is not None and record["pin_turn"] != current_turn
                 if record is not None:
                     record["epoch"] += 1  # the turn moved on; any in-flight pre commit is stale
-                    if record["pinned"]:
+                    if not needs_pin:
                         # Snapshot the pinned mode AND gate decision under the same lock: a
                         # newer claim must not flip this seal between the epoch bump and the IO.
                         seal_mode = (record["mode"], record["explicit"])
                         seal_gate = self._seal_gate(session_id, platform, seal_mode)
-                # An evicted (or never-started) session has no pin. Re-resolve HERE, on the
-                # scoped hook thread — never on the flush timer — so an explicit off still
-                # silences the failure banner while unset keeps today's errors default.
-                needs_pin = record is not None and not record["pinned"]
+                    record["turn"] += 1  # this seal consumes the turn; the next needs a fresh pin
                 captured = self._reply_by_session.pop(session_id, None)
                 snapshot = self._progress.turn_ended(session_id, self._now(), failed=bool(failed))
             if needs_pin:
@@ -521,9 +530,10 @@ class HermexPush:
                 seal_mode = (raw if raw in NOTIFY_CRON_MODES else "errors", raw is not None)
                 with self._lock:
                     record = self._sessions.get(session_id)
-                    if record is not None and not record["pinned"]:
+                    if record is not None and record["pin_turn"] != current_turn:
                         record["mode"], record["explicit"] = seal_mode
                         record["pinned"] = True
+                        record["pin_turn"] = current_turn
                     # Snapshot the ending turn's own gate decision too: a newer claim committing
                     # during the resolve must not flip this seal's orphan verdict.
                     seal_gate = self._seal_gate(session_id, platform, seal_mode)
