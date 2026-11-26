@@ -1169,3 +1169,53 @@ def test_seal_orphan_verdict_uses_its_own_resolved_mode_not_a_newer_claim(keys, 
     release.set()
     old.join(5)
     assert notifications(sender) == []
+
+
+def test_desktop_child_keeps_pushing_after_parent_eviction_under_off(push_with, sender):
+    # REGRESSION-GUARD (grok round 5): off governs automation, not desktop subtrees. Spawn
+    # observed a desktop parent (lineage_seen); a later parent eviction must not trip the
+    # unknown-lineage fail-closed branch and silence an interactive child.
+    push = push_with("off")
+    push.pre_llm_call(session_id="parent", platform="desktop")
+    push.subagent_start(parent_session_id="parent", child_session_id="child-1")
+    push.pre_llm_call(session_id="child-1", platform="subagent")
+    for i in range(MAX_TRACKED_SESSIONS - 1):  # evicts the parent (oldest), child survives
+        push.pre_llm_call(session_id=f"flood-{i}", platform="cron")
+    run_turn(push, session_id="child-1", platform="subagent")
+    assert [e["kind"] for e in notifications(sender)] == ["reply"]
+
+
+def test_pinned_seal_snapshots_mode_before_progress_io(keys, sender):
+    # SIGNATURE-RED on base (kwarg). grok round-5 hardening: an already-pinned seal snapshots
+    # mode+gate under the first lock, so a newer claim committing during the seal's progress IO
+    # cannot flip the ending turn's verdict.
+    import threading
+    phase = {"name": "first"}
+    started = threading.Event()
+    release = threading.Event()
+
+    def resolver():
+        return "off" if phase["name"] == "first" else "all"
+
+    push = HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
+                      notify_cron=resolver, schedule=lambda d, f: None)
+    push.pre_llm_call(session_id="s", platform="cron")  # pins off
+    push.post_llm_call(session_id="s", user_message="q", assistant_response="Done.", platform="cron")
+    original = push._emit_progress
+
+    def stalled(snapshot, _mode_override=None, _gate_override=None):
+        if snapshot is not None and snapshot.status in ("done", "failed"):
+            started.set()
+            release.wait(5)
+        return original(snapshot, _mode_override=_mode_override, _gate_override=_gate_override)
+
+    push._emit_progress = stalled
+    seal = threading.Thread(target=push.on_session_end, kwargs=dict(
+        session_id="s", completed=True, turn_id="t", platform="cron"))
+    seal.start()
+    assert started.wait(5)
+    phase["name"] = "second"
+    push.pre_llm_call(session_id="s", platform="cron")  # newer claim commits all mid-seal
+    release.set()
+    seal.join(5)
+    assert notifications(sender) == []

@@ -170,7 +170,7 @@ def _blank_session() -> dict[str, Any]:
     gate's existing fail-closed branch applies, instead of a remembered platform meeting a
     fallen-back mode pin (which would leak a failure banner under an explicit ``off``)."""
     return {"platform": "", "mode": "errors", "explicit": False, "inherited": "", "subagent": False,
-            "pinned": False, "parent": "", "gen": 0, "epoch": 0}
+            "pinned": False, "parent": "", "gen": 0, "epoch": 0, "lineage_seen": False}
 
 
 def clarify_question(args: Optional[dict[str, Any]]) -> str:
@@ -298,8 +298,9 @@ class HermexPush:
                 if name in AUTOMATION_PLATFORMS:
                     record["inherited"] = name
                     return name
-            elif parent is None and record["explicit"] and record["mode"] == "off":
-                record["inherited"] = "cron"  # lineage unknown; fail closed under explicit off
+            elif parent is None and record["explicit"] and record["mode"] == "off" \
+                    and not record["lineage_seen"]:
+                record["inherited"] = "cron"  # lineage never observed; fail closed under explicit off
                 return "cron"
         return platform
 
@@ -317,8 +318,9 @@ class HermexPush:
                 name = (parent["inherited"] or parent["platform"]).strip().lower()
                 if name in AUTOMATION_PLATFORMS:
                     return name
-            elif parent is None and seal_mode[1] and seal_mode[0] == "off":
-                return "cron"  # lineage unknown; the ending turn resolved explicit off
+            elif parent is None and seal_mode[1] and seal_mode[0] == "off" \
+                    and not record["lineage_seen"]:
+                return "cron"  # lineage never observed; the ending turn resolved explicit off
         return platform
 
     def _notify(self, kind: str, session_id: str, event_ref: str,
@@ -496,19 +498,24 @@ class HermexPush:
                        failed: bool = False, turn_id: str = "", turn_exit_reason: str = "",
                        platform: str = "", **_: Any) -> None:
         try:
+            seal_mode: Optional[tuple[str, bool]] = None
+            seal_gate: Optional[str] = None
             with self._lock:
                 self._remember_platform(session_id, platform)
                 record = self._sessions.get(session_id)
                 if record is not None:
                     record["epoch"] += 1  # the turn moved on; any in-flight pre commit is stale
+                    if record["pinned"]:
+                        # Snapshot the pinned mode AND gate decision under the same lock: a
+                        # newer claim must not flip this seal between the epoch bump and the IO.
+                        seal_mode = (record["mode"], record["explicit"])
+                        seal_gate = self._seal_gate(session_id, platform, seal_mode)
                 # An evicted (or never-started) session has no pin. Re-resolve HERE, on the
                 # scoped hook thread — never on the flush timer — so an explicit off still
                 # silences the failure banner while unset keeps today's errors default.
                 needs_pin = record is not None and not record["pinned"]
                 captured = self._reply_by_session.pop(session_id, None)
                 snapshot = self._progress.turn_ended(session_id, self._now(), failed=bool(failed))
-            seal_mode: Optional[tuple[str, bool]] = None
-            seal_gate: Optional[str] = None
             if needs_pin:
                 raw = self._notify_cron()
                 seal_mode = (raw if raw in NOTIFY_CRON_MODES else "errors", raw is not None)
@@ -624,6 +631,9 @@ class HermexPush:
                 parent = self._sessions.get(parent_session_id) if parent_session_id else None
                 parent_platform = ""
                 if parent is not None:
+                    # Spawn observed the parent: a later eviction must not reclassify this child
+                    # as unknown-lineage (a desktop parent's child keeps pushing under off).
+                    child["lineage_seen"] = True
                     parent_platform = (parent["inherited"] or parent["platform"]).strip().lower()
                     if parent["explicit"] and parent_platform in AUTOMATION_PLATFORMS:
                         child["inherited"] = parent_platform

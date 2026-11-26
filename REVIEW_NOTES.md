@@ -36,11 +36,11 @@ plus the two local review artifacts — drop both before any PR).
 
 | Check | Result |
 |---|---|
-| Clean venv suite (feature branch, rebuilt venv) | **299 passed, 30 skipped** |
+| Clean venv suite (feature branch, rebuilt venv) | **301 passed, 30 skipped** |
 | Clean venv suite (clean main baseline) | 119 passed, 8 skipped |
-| Hermes-env suite (feature branch) | **325 passed, 4 failed + 1 teardown error, 0 skipped** |
+| Hermes-env suite (feature branch) | **327 passed, 4 failed + 1 teardown error, 0 skipped** |
 | Hermes-env suite (clean main, same env) | 123 passed, **identical** 4 failures + 1 error |
-| Red-green: new tests on clean 0.7.3 | **179 failed / 120 passed / 30 skipped** = 173 signature-red TypeErrors + **4 behavior-red AssertionErrors** (kwarg-free config-driven discriminators) + **1 behavior-red KeyError** (clean-venv manifest schema test) + 1 signature-derived AssertionError (scopes test, labeled); 120 green = 119 original + 1 labeled regression guard |
+| Red-green: new tests on clean 0.7.3 | **181 failed / 120 passed / 30 skipped** = 175 signature-red TypeErrors + **4 behavior-red AssertionErrors** (kwarg-free config-driven discriminators) + **1 behavior-red KeyError** (clean-venv manifest schema test) + 1 signature-derived AssertionError (scopes test, labeled); 120 green = 119 original + 1 labeled regression guard |
 
 The 4 hermes-env failures + teardown error are pre-existing (host `.env`/key leakage into
 tmp-home fixtures, documented in PR #37); zero new failures in either environment.
@@ -226,9 +226,24 @@ Report: scratch/review-round5-sol.md.
 All three kimi probes re-run against the fixes: pass. Probe paths:
 scratch/review-round5-kimi-{stale-existing-pin,default-progress-regression,seal-lineage-race}.py.
 
-**glm-5.4 / grok-4.7:** running. Reports: scratch/review-round5-{glm,grok}.md.
+**grok-4.7 (xai-oauth): needs-rework on bb1fe03 → ALL ADDRESSED.** Reviewed the committed
+archive (correctly excluded the orchestrator's in-progress kimi fixes). Independently
+reproduced kimi's two majors (abandoned-claim stale pin; lost interactive running) — both
+already fixed in 0c94b0a, grok's proposed fix shape matches. NEW finding plus hardening:
+1. MINOR (new): the lazy fail-closed branch over-suppressed a DESKTOP parent's child after
+   the parent was evicted — off governs automation, not interactive subtrees. Fixed:
+   `lineage_seen` flag set at spawn when the parent was observed; the unknown-lineage
+   fail-closed branch (both _gate_platform and _seal_gate) runs only when lineage was never
+   observed. Regression: desktop child keeps pushing after parent eviction under off.
+2. Hardening (grok observation, not counted as a finding): an already-pinned seal now
+   snapshots mode AND gate under the first lock, closing the gap between the epoch bump and
+   the progress IO against a concurrent newer claim. Deterministic stalled-IO regression.
+grok's hunt probe retargeted at the live code: abandoned re-pin suppressed under off,
+failed-turn twin suppressed, desktop running restored, orphan seal replies 0.
 
-_(glm/grok results below — pending)_
+**glm-5.4:** running. Report: scratch/review-round5-glm.md.
+
+_(glm results below — pending)_
 
 ## Deviations from the plan (deliberate)
 
