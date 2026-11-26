@@ -36,11 +36,11 @@ plus the two local review artifacts — drop both before any PR).
 
 | Check | Result |
 |---|---|
-| Clean venv suite (feature branch, rebuilt venv) | **293 passed, 30 skipped** |
+| Clean venv suite (feature branch, rebuilt venv) | **299 passed, 30 skipped** |
 | Clean venv suite (clean main baseline) | 119 passed, 8 skipped |
-| Hermes-env suite (feature branch) | **319 passed, 4 failed + 1 teardown error, 0 skipped** |
+| Hermes-env suite (feature branch) | **325 passed, 4 failed + 1 teardown error, 0 skipped** |
 | Hermes-env suite (clean main, same env) | 123 passed, **identical** 4 failures + 1 error |
-| Red-green: new tests on clean 0.7.3 | **173 failed / 120 passed / 30 skipped** = 167 signature-red TypeErrors + **4 behavior-red AssertionErrors** (kwarg-free config-driven discriminators) + **1 behavior-red KeyError** (clean-venv manifest schema test) + 1 signature-derived AssertionError (scopes test, labeled); 120 green = 119 original + 1 labeled regression guard |
+| Red-green: new tests on clean 0.7.3 | **179 failed / 120 passed / 30 skipped** = 173 signature-red TypeErrors + **4 behavior-red AssertionErrors** (kwarg-free config-driven discriminators) + **1 behavior-red KeyError** (clean-venv manifest schema test) + 1 signature-derived AssertionError (scopes test, labeled); 120 green = 119 original + 1 labeled regression guard |
 
 The 4 hermes-env failures + teardown error are pre-existing (host `.env`/key leakage into
 tmp-home fixtures, documented in PR #37); zero new failures in either environment.
@@ -193,6 +193,42 @@ minor:
 
 **Final state: four review rounds (seven model passes) fully addressed; suites green modulo
 the four pre-existing host-leak failures identical to clean main.**
+
+## Round 5 — full reproduction panel (Caleb: every reviewer must reproduce findings)
+
+Panel: Kimi-K3.1-Pro, glm-5.4, gpt-5.6-sol, grok-4.7, qwen4-max-preview (orchestrator's own
+pass); muse-wonder-1.0 and gemini-4-carbon retried and still plan-gated (403 MODEL_NOT_IN_PLAN,
+Max+/Pro+). Mandate: re-run all surviving probes + suites with actual output recorded; every
+new finding requires a deterministic probe written and run by the reviewer.
+
+**qwen4-max-preview: approve.** All probes/suites reproduce; fresh line-level read found no
+new reproducible issue (one observation under the documented eviction boundary).
+Report: scratch/review-round5-qwen.md.
+
+**gpt-5.6-sol: approve, zero new findings.** Full reproduction table; fresh probe verified
+default parity, ciphertext privacy, interrupted/failed lifecycles, close()-vs-resolver race.
+Report: scratch/review-round5-sol.md.
+
+**Kimi-K3.1-Pro: needs-rework → ALL FIXED.** Three reproduced findings (2 major, 1 minor):
+1. MAJOR: a new claim kept the PREVIOUS turn's pin (pinned/mode/explicit not cleared), so an
+   abandoned resolve under a changed config leaked off replies+progress (seal skipped
+   re-resolution because needs_pin was false). Fixed: claim invalidates the pin to the
+   neutral unresolved state; seal re-resolves current config. Two-direction regression.
+2. MAJOR: moving turn_started behind the config resolve dropped default interactive
+   progress when pre was abandoned (base [running,done,reply] vs head [reply] — zero-change
+   regression). Fixed: progress state + interactive running at CLAIM time (0.7.3 timing);
+   automation running deferred to the commit which knows the mode. Differential regression
+   for completed/failed/interrupted desktop turns.
+3. MINOR: the seal snapshotted its mode but not its orphan-lineage verdict; a newer claim
+   committing all during the seal's resolve flipped an explicit-off orphan back to subagent.
+   Fixed: _seal_gate computes the ending turn's own gate decision under the lock from its own
+   resolved mode; _notify/_emit_progress accept _gate_override. Control+race regression.
+All three kimi probes re-run against the fixes: pass. Probe paths:
+scratch/review-round5-kimi-{stale-existing-pin,default-progress-regression,seal-lineage-race}.py.
+
+**glm-5.4 / grok-4.7:** running. Reports: scratch/review-round5-{glm,grok}.md.
+
+_(glm/grok results below — pending)_
 
 ## Deviations from the plan (deliberate)
 

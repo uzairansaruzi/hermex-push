@@ -303,15 +303,35 @@ class HermexPush:
                 return "cron"
         return platform
 
+    def _seal_gate(self, session_id: str, platform: str, seal_mode: tuple[str, bool]) -> str:
+        """The ending turn's OWN gate-platform decision, computed under the lock from its own
+        resolved mode — a newer claim's pin must not change this seal's orphan verdict."""
+        record = self._sessions.get(session_id)
+        if record is None:
+            return platform
+        if record["inherited"]:
+            return record["inherited"]
+        if record["subagent"] and record["parent"]:
+            parent = self._sessions.get(record["parent"])
+            if parent is not None and parent["explicit"]:
+                name = (parent["inherited"] or parent["platform"]).strip().lower()
+                if name in AUTOMATION_PLATFORMS:
+                    return name
+            elif parent is None and seal_mode[1] and seal_mode[0] == "off":
+                return "cron"  # lineage unknown; the ending turn resolved explicit off
+        return platform
+
     def _notify(self, kind: str, session_id: str, event_ref: str,
-                _mode_override: Optional[tuple[str, bool]] = None, **content: Any) -> None:
+                _mode_override: Optional[tuple[str, bool]] = None,
+                _gate_override: Optional[str] = None, **content: Any) -> None:
         """Seal one banner. ``content`` is the ``preview`` fields besides the title, which is
         the bot's name and the kind's label; the name is only read when a banner goes out.
-        ``_mode_override`` carries the ending turn's own resolved mode when its pin was evicted
-        and a newer turn may have re-pinned the shared record mid-resolve."""
+        ``_mode_override``/``_gate_override`` carry the ending turn's own resolved mode and gate
+        decision when its pin was evicted and a newer claim may have moved the shared record."""
         platform, source, is_subagent = self._session(session_id)
         mode = (_mode_override[0] if _mode_override else None) or self._mode_for(session_id)
-        if not should_notify(session_id, self._gate_platform(session_id, platform), kind, mode):
+        gate = _gate_override if _gate_override is not None else self._gate_platform(session_id, platform)
+        if not should_notify(session_id, gate, kind, mode):
             return
         keys = self._keys_or_none()
         if keys is None:
@@ -328,14 +348,16 @@ class HermexPush:
     # -- progress -------------------------------------------------------------------------
 
     def _emit_progress(self, snapshot: Optional[ProgressSnapshot],
-                       _mode_override: Optional[tuple[str, bool]] = None) -> None:
+                       _mode_override: Optional[tuple[str, bool]] = None,
+                       _gate_override: Optional[str] = None) -> None:
         if snapshot is None:
             self._arm_flush()
             return
         platform, source, is_subagent = self._session(snapshot.session_id)
         mode = (_mode_override[0] if _mode_override else None) or self._mode_for(snapshot.session_id)
-        if not should_notify(snapshot.session_id, self._gate_platform(snapshot.session_id, platform),
-                             None, mode):
+        gate = (_gate_override if _gate_override is not None
+                else self._gate_platform(snapshot.session_id, platform))
+        if not should_notify(snapshot.session_id, gate, None, mode):
             return
         keys = self._keys_or_none()
         if keys is None:
@@ -424,11 +446,24 @@ class HermexPush:
                 first_sight = not record["platform"] and bool(platform)
                 if platform:
                     record["platform"] = platform
+                # A new claim invalidates the previous turn's pin: if this resolve is abandoned,
+                # the record must read as unresolved so tool progress falls back to the default
+                # and the seal re-resolves the CURRENT config instead of trusting a stale mode.
+                record["pinned"] = False
+                record["mode"] = "errors"
+                record["explicit"] = False
                 self._sessions.remember(session_id, record)
                 self._reply_by_session.pop(session_id, None)
+                # Progress state at claim time (0.7.3 timing): an abandoned resolve must not cost
+                # the turn its Live Activity. Interactive running goes out now; automation
+                # running is deferred to the commit, which knows the resolved mode.
+                snapshot = self._progress.turn_started(session_id, self._now())
+                claim_emitted = should_notify(session_id, platform, None, "errors")
             if first_sight:  # ids and platform only, never content
                 logger.info("hermex-push: session %s platform=%r source=%s", session_id, platform,
                             coarse_source(platform))
+            if claim_emitted:
+                self._emit_progress(snapshot)
             # Resolve on the calling (scoped hook) thread, outside the lock: the host's config
             # reader is profile-scope-aware and file-signature-cached.
             raw = self._notify_cron()
@@ -440,8 +475,8 @@ class HermexPush:
                 record["mode"], record["explicit"] = mode, raw is not None
                 record["pinned"] = True
                 self._sessions.remember(session_id, record)
-                snapshot = self._progress.turn_started(session_id, self._now())
-            self._emit_progress(snapshot)
+            if not claim_emitted:
+                self._emit_progress(snapshot)
         except Exception:
             logger.warning("hermex-push: pre_llm_call failed", exc_info=True)
 
@@ -473,6 +508,7 @@ class HermexPush:
                 captured = self._reply_by_session.pop(session_id, None)
                 snapshot = self._progress.turn_ended(session_id, self._now(), failed=bool(failed))
             seal_mode: Optional[tuple[str, bool]] = None
+            seal_gate: Optional[str] = None
             if needs_pin:
                 raw = self._notify_cron()
                 seal_mode = (raw if raw in NOTIFY_CRON_MODES else "errors", raw is not None)
@@ -481,20 +517,25 @@ class HermexPush:
                     if record is not None and not record["pinned"]:
                         record["mode"], record["explicit"] = seal_mode
                         record["pinned"] = True
+                    # Snapshot the ending turn's own gate decision too: a newer claim committing
+                    # during the resolve must not flip this seal's orphan verdict.
+                    seal_gate = self._seal_gate(session_id, platform, seal_mode)
             # The ending turn gates on its OWN resolved mode even if a concurrent pre_llm_call
             # re-pinned the shared record while the resolver ran (the host can abandon a
             # timed-out hook without joining it). Never overwrite the newer pin.
-            self._emit_progress(snapshot, _mode_override=seal_mode)
+            self._emit_progress(snapshot, _mode_override=seal_mode, _gate_override=seal_gate)
             if interrupted:
                 return
             ref = turn_id or str(int(self._now()))
             if failed:
                 self._notify("turn_error", session_id, ref, _mode_override=seal_mode,
+                             _gate_override=seal_gate,
                              body=turn_exit_reason or "The agent stopped without finishing.")
             elif completed and captured is not None:
                 user_message, reply = captured
                 if not is_intentional_silence_response(reply):
                     self._notify("reply", session_id, ref, _mode_override=seal_mode,
+                                 _gate_override=seal_gate,
                                  subtitle=user_message,
                                  body=strip_trailing_silence_marker(reply))
         except Exception:

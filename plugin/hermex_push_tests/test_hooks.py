@@ -991,9 +991,9 @@ def test_stale_commit_after_seal_does_not_resurrect_progress(keys, sender):
     release.set()
     old.join(5)
     assert [e["kind"] for e in notifications(sender)] == ["reply"]
-    # No activity ever started (the pre worker was abandoned), so nothing ends either; the
-    # stale commit must not resurrect a late "running" after the seal.
-    assert [e["status"] for _, e in sender.events if e["kind"] == "progress"] == []
+    # Claim-time progress (0.7.3 timing) gives running+done even though the resolve was
+    # abandoned; the stale commit must not add a LATE running after the seal.
+    assert [e["status"] for _, e in sender.events if e["kind"] == "progress"] == ["running", "done"]
 
 
 def test_uncommitted_automation_parent_still_gates_child_under_off(keys, sender):
@@ -1060,3 +1060,112 @@ def test_notify_cron_reader_yaml11_booleans(monkeypatch, raw, expected):
     cfg = {"plugins": {"entries": {"hermex-push": {"settings": {"notify_cron": raw}}}}}
     monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: cfg)
     assert hooks_mod.notify_cron_from_config() == expected
+
+
+# -- round-5 regressions (Kimi-K3.1-Pro reproduction panel) ----------------------------------
+
+
+@pytest.mark.parametrize(("first", "second", "expected"), [("all", "off", 0), ("off", "all", 1)])
+def test_new_claim_invalidates_the_previous_pin_when_the_resolve_is_abandoned(keys, sender, first, second, expected):
+    # SIGNATURE-RED on base (kwarg). Turn 1 pins `first`; the config changes; turn 2's claim
+    # must invalidate that pin so an abandoned resolve cannot leak the old mode through tool
+    # progress or the seal (which re-resolves the CURRENT config).
+    import threading
+    phase = {"name": "turn1"}
+    started = threading.Event()
+    release = threading.Event()
+
+    def resolver():
+        if phase["name"] == "turn2":
+            started.set()
+            release.wait(5)
+            return second
+        if phase["name"] == "seal":
+            return second
+        return first
+
+    push = HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
+                      notify_cron=resolver, schedule=lambda d, f: None)
+    run_turn(push, session_id="s", platform="cron")  # turn 1 completes under `first`
+    sender.events.clear()
+    phase["name"] = "turn2"
+    old = threading.Thread(target=push.pre_llm_call, kwargs=dict(session_id="s", platform="cron"))
+    old.start()
+    assert started.wait(5)
+    push.pre_tool_call(tool_name="terminal", session_id="s")
+    push.post_llm_call(session_id="s", user_message="q", assistant_response="Done.", platform="cron")
+    phase["name"] = "seal"
+    push.on_session_end(session_id="s", completed=True, turn_id="t2", platform="cron")
+    assert len(notifications(sender)) == expected
+    release.set()
+    old.join(5)  # the stale commit drops on epoch; it must add nothing
+    assert len(notifications(sender)) == expected
+
+
+@pytest.mark.parametrize(("end", "kinds", "statuses"), [
+    (dict(completed=True), ["reply"], ["running", "done"]),
+    (dict(completed=False, failed=True, turn_exit_reason="boom"), ["turn_error"], ["running", "failed"]),
+    (dict(completed=False, interrupted=True), [], ["running", "done"]),
+])
+def test_abandoned_resolve_keeps_default_interactive_progress(keys, sender, end, kinds, statuses):
+    # SIGNATURE-RED on base (kwarg). 0.7.3 emitted the interactive running event before any
+    # slow work; an abandoned config read must not cost the turn its Live Activity (base parity).
+    import threading
+    phase = {"name": "pre"}
+    started = threading.Event()
+    release = threading.Event()
+
+    def resolver():
+        if phase["name"] == "pre":
+            started.set()
+            release.wait(5)
+        return "errors"
+
+    push = HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
+                      notify_cron=resolver, schedule=lambda d, f: None)
+    old = threading.Thread(target=push.pre_llm_call, kwargs=dict(session_id="s", platform="desktop"))
+    old.start()
+    assert started.wait(5)
+    phase["name"] = "seal"
+    push.post_llm_call(session_id="s", user_message="q", assistant_response="Done.", platform="desktop")
+    push.on_session_end(session_id="s", turn_id="t", platform="desktop", **end)
+    assert [e["kind"] for e in notifications(sender)] == kinds
+    assert [e["status"] for _, e in sender.events if e["kind"] == "progress"] == statuses
+    release.set()
+    old.join(5)
+
+
+def test_seal_orphan_verdict_uses_its_own_resolved_mode_not_a_newer_claim(keys, sender):
+    # SIGNATURE-RED on base (kwarg). The seal snapshots its mode AND its orphan-lineage verdict:
+    # a newer claim committing `all` during the seal's resolve must not flip an explicit-off
+    # orphan child back to an ordinary subagent.
+    import threading
+    phase = {"name": "setup"}
+    started = threading.Event()
+    release = threading.Event()
+
+    def resolver():
+        if phase["name"] == "seal":
+            started.set()
+            release.wait(5)
+            return "off"
+        if phase["name"] == "newclaim":
+            return "all"
+        return "errors"
+
+    push = HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
+                      notify_cron=resolver, schedule=lambda d, f: None)
+    # Parent never tracked: under errors the orphan gets no marker; lineage stays unknown.
+    push.subagent_start(parent_session_id="ghost", child_session_id="child")
+    push.post_llm_call(session_id="child", user_message="q", assistant_response="Done.",
+                       platform="subagent")
+    phase["name"] = "seal"
+    old = threading.Thread(target=push.on_session_end, kwargs=dict(
+        session_id="child", completed=True, turn_id="t", platform="subagent"))
+    old.start()
+    assert started.wait(5)
+    phase["name"] = "newclaim"
+    push.pre_llm_call(session_id="child", platform="subagent")  # newer claim commits `all`
+    release.set()
+    old.join(5)
+    assert notifications(sender) == []
