@@ -25,11 +25,21 @@ config_schema:
     type: str
     choices: ["off", "errors", "all"]
     default: "errors"
-    label: "Cron & kanban notifications"
+    label: "Cron notifications"
     description: >
-      Push banners for automation turns (cron and kanban). off: nothing, not even
-      failures. errors: failed turns only (the default). all: every non-silent
-      reply, failures, and Live Activity progress. [SILENT] replies never push.
+      Push banners for scheduled cron turns. off: nothing, not even failures.
+      errors: failed turns only (the default). all: every non-silent reply,
+      failures, and Live Activity progress. [SILENT] replies never push.
+  notify_kanban:
+    type: str
+    choices: ["off", "errors", "all"]
+    default: "errors"
+    label: "Kanban notifications"
+    description: >
+      Push banners for kanban worker turns, independent of the cron setting.
+      off: nothing, not even failures. errors: failed turns only (the default).
+      all: every non-silent reply, failures, and Live Activity progress.
+      [SILENT] replies never push.
 provides_hooks:
   - pre_llm_call
   - post_llm_call

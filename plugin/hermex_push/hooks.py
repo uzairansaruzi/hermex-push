@@ -79,12 +79,15 @@ def relay_url_from_env() -> str:
 
 
 NOTIFY_CRON_MODES = frozenset({"off", "errors", "all"})
-# One warning per distinct invalid value, not per turn: the reader re-runs every pre_llm_call.
+# Per-platform knobs under the automation umbrella: a cron session reads notify_cron, a
+# kanban session reads notify_kanban. Each defaults to errors (today's gate) independently.
+NOTIFY_KEYS = {"cron": "notify_cron", "kanban": "notify_kanban"}
+# One warning per distinct (key, invalid value), not per turn: the reader re-runs every pre_llm_call.
 _WARNED_NOTIFY_CRON_VALUES: set[str] = set()
 
 
-def notify_cron_from_config() -> Optional[str]:
-    """The profile's ``plugins.entries.hermex-push.settings.notify_cron``, or None when unset.
+def notify_mode_from_config(platform: str) -> Optional[str]:
+    """The profile's ``plugins.entries.hermex-push.settings.notify_<platform>``, or None when unset.
 
     Reads through the host's profile-scope-aware, file-signature-cached config reader (the same
     path ``ctx.get_config`` uses), so a scoped hook thread gets its own profile's value and an
@@ -96,7 +99,11 @@ def notify_cron_from_config() -> Optional[str]:
     Outside hermes-agent, or on any read/normalize failure, the knob is unset: the documented
     default applies and the hook never raises. A host config outage (``ConfigBackendUnavailable``,
     a ``SystemExit`` subclass) fails closed to ``off`` — never the default, which could emit a
-    failure banner the unavailable config actually opted out of."""
+    failure banner the unavailable config actually opted out of. A platform outside the
+    automation umbrella has no knob and reads as unset."""
+    key = NOTIFY_KEYS.get((platform or "").strip().lower())
+    if key is None:
+        return None
     try:
         from hermes_cli.config import load_config_readonly
         config = load_config_readonly() or {}
@@ -107,13 +114,13 @@ def notify_cron_from_config() -> Optional[str]:
         entry = entries.get(PLUGIN_NAME) if isinstance(entries, dict) else None
         entry = entry if isinstance(entry, dict) else {}
         settings = entry.get("settings")
-        if isinstance(settings, dict) and "notify_cron" in settings:
-            raw = settings["notify_cron"]
+        if isinstance(settings, dict) and key in settings:
+            raw = settings[key]
             if raw is None:
                 return None
         else:
             legacy = entry.get("config")  # the legacy subtree ctx.get_config falls back to
-            raw = legacy.get("notify_cron") if isinstance(legacy, dict) else None
+            raw = legacy.get(key) if isinstance(legacy, dict) else None
         if raw is None:
             return None
         if raw is False:
@@ -123,19 +130,24 @@ def notify_cron_from_config() -> Optional[str]:
         mode = str(raw).strip().lower()
         if mode in NOTIFY_CRON_MODES:
             return mode
-        key = str(raw)  # hashable even when the stored value is a list/dict
-        if key not in _WARNED_NOTIFY_CRON_VALUES:
-            _WARNED_NOTIFY_CRON_VALUES.add(key)
-            logger.warning("hermex-push: notify_cron=%r is not off|errors|all; using errors", raw)
+        token = key + ":" + str(raw)  # hashable even when the stored value is a list/dict
+        if token not in _WARNED_NOTIFY_CRON_VALUES:
+            _WARNED_NOTIFY_CRON_VALUES.add(token)
+            logger.warning("hermex-push: %s=%r is not off|errors|all; using errors", key, raw)
         return "errors"
     except SystemExit:
         # ConfigBackendUnavailable is a SystemExit subclass by host design, so `except Exception`
         # would let a config outage escape the hook and break the turn. Contain it and fail
         # closed to off: the unavailable config might say off.
-        logger.debug("hermex-push: config backend unavailable; notify_cron fails closed to off")
+        logger.debug("hermex-push: config backend unavailable; %s fails closed to off", key)
         return "off"
     except Exception:
         return None
+
+
+def notify_cron_from_config() -> Optional[str]:
+    """Back-compat: the cron knob. The umbrella reader is ``notify_mode_from_config(platform)``."""
+    return notify_mode_from_config("cron")
 
 
 def bot_name_for(profile: str) -> str:
@@ -199,7 +211,7 @@ class HermexPush:
         relay_url: Callable[[], str] = relay_url_from_env, now: Callable[[], float] = time.time,
         schedule: Optional[Callable[[float, Callable[[], None]], Any]] = None,
         bot_name: Optional[Callable[[], str]] = None,
-        notify_cron: Optional[Callable[[], Optional[str]]] = None,
+        notify_automation: Optional[Callable[[str], Optional[str]]] = None,
     ) -> None:
         self._profile = "" if profile == "default" else profile
         self._bot_name = bot_name or (lambda: bot_name_for(self._profile))
@@ -207,7 +219,7 @@ class HermexPush:
         self._keys_loader = keys_loader
         self._relay_url = relay_url
         self._relay_url_cache: tuple[float, str] = (float("-inf"), "")
-        self._notify_cron = notify_cron or notify_cron_from_config
+        self._notify_automation = notify_automation or notify_mode_from_config
         self._now = now
         self._schedule = schedule or self._timer
         self._lock = threading.RLock()
@@ -281,6 +293,39 @@ class HermexPush:
         time an unpinned record is re-resolved on the scoped thread before any banner goes out."""
         record = self._sessions.get(session_id)
         return record["mode"] if record else "errors"
+
+    def _resolve_mode(self, session_id: str, platform: str, record: Optional[dict]) -> Optional[str]:
+        """Resolve the automation knob for this session's EFFECTIVE platform: a cron session
+        reads ``notify_cron``, a kanban session ``notify_kanban``. The resolver is called for every
+        session (the real reader short-circuits non-automation platforms to unset, so an interactive
+        turn does no config IO); a delegated child whose lineage is still unknown reads both knobs
+        and fails closed to the most restrictive explicit choice, so an evicted automation parent
+        cannot leak a banner under off. Runs on a scoped hook thread, outside the lock."""
+        gate = self._gate_platform(session_id, platform)
+        if (record is not None and record["subagent"] and record["parent"]
+                and not record["lineage_seen"]):
+            # Unknown lineage (parent evicted/untracked): re-combine BOTH knobs every resolve.
+            # A fail-closed marker (inherited="cron") only picks the gate platform; it must not
+            # make us re-read cron's knob alone, which could be "all" while kanban's "off" was
+            # what silenced the orphan. Real inherited children have lineage_seen=True and read
+            # their own platform's knob below.
+            return self._resolve_orphan()
+        return self._notify_automation(gate)
+
+    def _resolve_orphan(self) -> Optional[str]:
+        """Unknown-lineage child: combine both knobs, most restrictive wins (off > errors > all).
+        None only when BOTH are unset, preserving 0.7.3's failure-passthrough default; any explicit
+        setting marks the child explicit so the fail-closed orphan guard can engage. An orphan of an
+        ``all`` parent reads errors when the other platform is more restrictive — a bounded-memory
+        boundary that errs toward silence, never toward a leak."""
+        modes = [self._notify_automation(p) for p in ("cron", "kanban")]
+        if all(m is None for m in modes):
+            return None
+        normalized = [m if m in NOTIFY_CRON_MODES else "errors" for m in modes]
+        for restrictive in ("off", "errors"):
+            if restrictive in normalized:
+                return restrictive
+        return "all"
 
     def _gate_platform(self, session_id: str, platform: str) -> str:
         """A delegated child of an automation session gates as automation when the profile set
@@ -474,7 +519,7 @@ class HermexPush:
                 self._emit_progress(snapshot)
             # Resolve on the calling (scoped hook) thread, outside the lock: the host's config
             # reader is profile-scope-aware and file-signature-cached.
-            raw = self._notify_cron()
+            raw = self._resolve_mode(session_id, platform, record)
             mode = raw if raw in NOTIFY_CRON_MODES else "errors"
             with self._lock:
                 record = self._sessions.get(session_id)
@@ -526,7 +571,7 @@ class HermexPush:
                 captured = self._reply_by_session.pop(session_id, None)
                 snapshot = self._progress.turn_ended(session_id, self._now(), failed=bool(failed))
             if needs_pin:
-                raw = self._notify_cron()
+                raw = self._resolve_mode(session_id, platform, record)
                 seal_mode = (raw if raw in NOTIFY_CRON_MODES else "errors", raw is not None)
                 with self._lock:
                     record = self._sessions.get(session_id)
@@ -654,7 +699,8 @@ class HermexPush:
                                          and parent_platform in AUTOMATION_PLATFORMS)
                 orphan = bool(parent_session_id) and (parent is None or unresolved_automation)
             if orphan:
-                raw = self._notify_cron()
+                raw = (self._notify_automation(parent_platform)
+                       if parent_platform in AUTOMATION_PLATFORMS else self._resolve_orphan())
                 if raw is not None:
                     with self._lock:
                         child = self._sessions.get(child_session_id)

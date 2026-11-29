@@ -42,7 +42,7 @@ def coarse_source(platform: str | None) -> str:
 
 
 def automation_allows(mode: str, kind: str | None) -> bool:
-    """One resolved ``notify_cron`` mode's verdict for an automation turn. ``errors`` (the
+    """One resolved automation mode's verdict for an automation turn. ``errors`` (the
     documented default, what 0.7.3 shipped) keeps the failure banner; ``all`` opens replies and
     progress too; ``off`` silences everything. Any unknown value fails closed."""
     if mode == "all":
@@ -57,7 +57,8 @@ def should_notify(session_id: str | None, platform: str | None, kind: str | None
     """Fail closed: a session whose platform is unknown could be a chat platform that already
     notified the user, so it gets nothing until a turn hook names its platform. ``kind`` is the
     banner kind (progress calls omit it). ``notify_automation`` is the profile's resolved
-    ``notify_cron`` mode and governs only the automation-platform branch; legacy ``cron_``/
+    per-platform mode (``notify_cron`` for cron, ``notify_kanban`` for kanban) and governs only
+    the automation-platform branch; legacy ``cron_``/
     ``kanban_`` id prefixes stay skipped in every mode, preserving 0.7.3's invariant (pre-0.22
     hosts need an upgrade for the knob to act)."""
     if not session_id:

@@ -202,10 +202,11 @@ def test_notify_cron_schema_choices_survive_yaml_11():
     import yaml
     from hermex_push.hooks import NOTIFY_CRON_MODES
     manifest = yaml.safe_load((Path(__file__).resolve().parents[1] / "plugin.yaml").read_text())
-    schema = manifest["config_schema"]["notify_cron"]
-    assert schema["choices"] == ["off", "errors", "all"]
-    assert set(schema["choices"]) == set(NOTIFY_CRON_MODES)
-    assert schema["default"] == "errors"
+    for key in ("notify_cron", "notify_kanban"):
+        schema = manifest["config_schema"][key]
+        assert schema["choices"] == ["off", "errors", "all"]
+        assert set(schema["choices"]) == set(NOTIFY_CRON_MODES)
+        assert schema["default"] == "errors"
 
 
 def test_restart_needs_the_dashboard_sign_in(monkeypatch):

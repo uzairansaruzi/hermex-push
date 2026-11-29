@@ -132,7 +132,7 @@ def test_profiles_keep_independent_notify_cron_modes(keys, sender):
     def make_push(profile):
         push = HermexPush(profile=profile, sender=sender, keys_loader=lambda: keys,
                           relay_url=lambda: "https://relay.test/", schedule=lambda delay, fn: None,
-                          notify_cron=lambda p=profile: modes[p])
+                          notify_automation=lambda platform, p=profile: modes[p])
         state["pushes"].append(push)
         return push
 

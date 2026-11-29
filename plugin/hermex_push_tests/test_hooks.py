@@ -392,7 +392,7 @@ def push_with(keys, sender):
     def _make(mode):
         clock = {"now": 1000.0}
         p = HermexPush(profile="work", sender=sender, keys_loader=lambda: keys,
-                       relay_url=lambda: "https://relay.test/", notify_cron=lambda: mode,
+                       relay_url=lambda: "https://relay.test/", notify_automation=lambda platform: mode,
                        now=lambda: clock["now"], schedule=lambda delay, fn: None,
                        bot_name=lambda: "Inbox Triage")
         p.clock = clock
@@ -443,6 +443,81 @@ def test_unset_knob_keeps_todays_default(push_with, sender):
     push.on_session_end(session_id="local-bbb", completed=False, interrupted=False, failed=True,
                         turn_id="t", turn_exit_reason="boom", platform="cron")
     assert [e["kind"] for e in notifications(sender)] == ["turn_error"]
+
+
+def _push_modes(keys, sender, cron, kanban):
+    """A push whose umbrella resolver returns each platform's own knob independently."""
+    modes = {"cron": cron, "kanban": kanban}
+    return HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
+                      notify_automation=lambda platform: modes.get(platform),
+                      schedule=lambda d, f: None)
+
+
+@pytest.mark.parametrize(("cron", "kanban", "platform", "expected"), [
+    ("all", "off", "cron", 1),     # cron opted in, kanban silenced
+    ("all", "off", "kanban", 0),
+    ("off", "all", "cron", 0),     # the mirror: kanban opted in, cron silenced
+    ("off", "all", "kanban", 1),
+    ("all", "all", "cron", 1),
+    ("off", "off", "kanban", 0),
+    ("errors", "all", "cron", 0),  # cron keeps failures only; a success is dropped
+    ("errors", "all", "kanban", 1),
+])
+def test_cron_and_kanban_knobs_are_independent(keys, sender, cron, kanban, platform, expected):
+    # SIGNATURE-RED on base (no notify_automation kwarg). Each platform reads its OWN knob:
+    # enabling one never enables the other, the whole point of the split.
+    push = _push_modes(keys, sender, cron, kanban)
+    run_turn(push, session_id="local-auto", platform=platform)
+    assert len(notifications(sender)) == expected
+
+
+@pytest.mark.parametrize(("kanban", "expected"), [("off", 0), ("all", 1)])
+def test_kanban_child_inherits_the_kanban_knob_not_cron(keys, sender, kanban, expected):
+    # cron is explicitly all, yet a kanban worker's child gates under notify_kanban alone.
+    push = _push_modes(keys, sender, "all", kanban)
+    push.pre_llm_call(session_id="kparent", platform="kanban")
+    push.subagent_start(parent_session_id="kparent", child_session_id="kchild")
+    run_turn(push, session_id="kchild", platform="subagent")
+    assert len(notifications(sender)) == expected
+
+
+@pytest.mark.parametrize(("cron", "kanban", "expected"), [
+    ("off", "all", 0),   # unknown lineage: the restrictive off wins across both knobs
+    ("all", "off", 0),   # off via KANBAN must silence even though cron is all (marker re-combines)
+    ("all", "all", 1),   # both opted in: no off marker, unknown lineage keeps the subagent push
+    ("errors", "all", 1),  # fail-closed engages only on explicit OFF (reviewed boundary); an
+                           # explicit-errors orphan is not gated as automation, so it still pushes
+])
+def test_orphan_unknown_lineage_combines_both_knobs_fail_closed(keys, sender, cron, kanban, expected):
+    # Parent never tracked (evicted before spawn): lineage unknown, so the child reads BOTH
+    # knobs. An explicit off anywhere fails closed (silences); errors/all keep today's push.
+    push = _push_modes(keys, sender, cron, kanban)
+    push.subagent_start(parent_session_id="ghost", child_session_id="orphan")
+    run_turn(push, session_id="orphan", platform="subagent")
+    assert len(notifications(sender)) == expected
+
+
+def test_orphan_both_unset_keeps_failure_passthrough(keys, sender):
+    push = _push_modes(keys, sender, None, None)
+    push.subagent_start(parent_session_id="ghost", child_session_id="orphan")
+    push.pre_llm_call(session_id="orphan", platform="subagent")
+    push.on_session_end(session_id="orphan", completed=False, interrupted=False, failed=True,
+                        turn_id="t", turn_exit_reason="boom", platform="subagent")
+    assert [e["kind"] for e in notifications(sender)] == ["turn_error"]
+
+
+def test_reader_resolves_each_platform_key_independently(monkeypatch):
+    # notify_kanban set, notify_cron unset: the cron reader sees None (default), the kanban
+    # reader sees the explicit value. A non-automation platform has no knob at all.
+    from hermex_push.hooks import notify_mode_from_config
+    cfg = {"plugins": {"entries": {"hermex-push": {"settings": {"notify_kanban": "all"}}}}}
+    config_mod = types.ModuleType("hermes_cli.config")
+    config_mod.load_config_readonly = lambda: cfg
+    monkeypatch.setitem(sys.modules, "hermes_cli", types.ModuleType("hermes_cli"))
+    monkeypatch.setitem(sys.modules, "hermes_cli.config", config_mod)
+    assert notify_mode_from_config("cron") is None
+    assert notify_mode_from_config("kanban") == "all"
+    assert notify_mode_from_config("desktop") is None
 
 
 def test_interrupted_cron_turn_under_all_sends_only_progress(push_with, sender):
@@ -524,7 +599,7 @@ def test_mode_is_pinned_for_the_turn(keys, sender):
     clock = {"now": 1000.0}
     mode = {"value": "errors"}
     push = HermexPush(profile="work", sender=sender, keys_loader=lambda: keys,
-                      relay_url=lambda: "https://relay.test/", notify_cron=lambda: mode["value"],
+                      relay_url=lambda: "https://relay.test/", notify_automation=lambda platform: mode["value"],
                       now=lambda: clock["now"], schedule=lambda delay, fn: None)
     push.pre_llm_call(session_id="local-1f7a8d60", platform="cron")
     mode["value"] = "all"  # a config edit mid-turn
@@ -539,7 +614,7 @@ def test_mode_is_pinned_for_the_turn(keys, sender):
 def test_unwatched_cron_progress_backs_off_under_all(keys, sender):
     clock = {"now": 1000.0}
     push = HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
-                      notify_cron=lambda: "all", now=lambda: clock["now"], schedule=lambda delay, fn: None)
+                      notify_automation=lambda platform: "all", now=lambda: clock["now"], schedule=lambda delay, fn: None)
     sender.result = "no_activity"
     push.pre_llm_call(session_id="local-1f7a8d60", platform="cron")
     for second in range(1, 170):
@@ -555,7 +630,7 @@ def test_unwatched_cron_progress_backs_off_under_all(keys, sender):
 def test_cron_tool_progress_coalesces_under_all(keys, sender):
     clock, delays = {"now": 1000.0}, []
     push = HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
-                      notify_cron=lambda: "all", now=lambda: clock["now"],
+                      notify_automation=lambda platform: "all", now=lambda: clock["now"],
                       schedule=lambda delay, fn: delays.append(delay))
     push.pre_llm_call(session_id="local-1f7a8d60", platform="cron")
     clock["now"] += 3
@@ -687,13 +762,13 @@ def test_the_resolver_never_runs_on_flush_or_drain_threads(keys, sender):
     import threading
     calls = []
 
-    def resolver():
+    def resolver(platform):
         calls.append(threading.current_thread().name)
         return "all"
 
     clock = {"now": 1000.0}
     push = HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
-                      notify_cron=resolver, now=lambda: clock["now"], schedule=lambda d, f: None)
+                      notify_automation=resolver, now=lambda: clock["now"], schedule=lambda d, f: None)
     push.pre_llm_call(session_id="local-1f7a8d60", platform="cron")
     push.pre_tool_call(tool_name="terminal", session_id="local-1f7a8d60")  # held update
     push.pre_tool_call(tool_name="terminal", session_id="never-pinned")  # no pre_llm_call pin
@@ -826,7 +901,7 @@ def test_seal_keeps_its_own_mode_when_a_new_turn_pins_mid_resolve(keys, sender):
     started = threading.Event()
     release = threading.Event()
 
-    def resolver():
+    def resolver(platform):
         if phase["name"] == "seal":
             started.set()
             release.wait(5)
@@ -834,7 +909,7 @@ def test_seal_keeps_its_own_mode_when_a_new_turn_pins_mid_resolve(keys, sender):
         return "errors" if phase["name"] == "newturn" else "off"
 
     push = HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
-                      notify_cron=resolver, schedule=lambda d, f: None)
+                      notify_automation=resolver, schedule=lambda d, f: None)
     push.pre_llm_call(session_id="victim", platform="cron")
     for i in range(MAX_TRACKED_SESSIONS):
         push.pre_llm_call(session_id=f"flood-{i}", platform="cron")
@@ -914,7 +989,7 @@ def test_stale_pre_llm_call_worker_cannot_overwrite_a_newer_turns_pin(keys, send
     started = threading.Event()
     release = threading.Event()
 
-    def resolver():
+    def resolver(platform):
         if phase["name"] == "stale":
             started.set()
             release.wait(5)
@@ -922,7 +997,7 @@ def test_stale_pre_llm_call_worker_cannot_overwrite_a_newer_turns_pin(keys, send
         return fresh_mode
 
     push = HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
-                      notify_cron=resolver, schedule=lambda d, f: None)
+                      notify_automation=resolver, schedule=lambda d, f: None)
     old = threading.Thread(target=push.pre_llm_call, kwargs=dict(session_id="s", platform="cron"))
     old.start()
     assert started.wait(5)
@@ -947,14 +1022,14 @@ def test_stale_commit_after_post_llm_call_does_not_steal_the_reply(keys, sender)
     started = threading.Event()
     release = threading.Event()
 
-    def resolver():
+    def resolver(platform):
         if phase["name"] == "stale":
             started.set()
             release.wait(5)
         return "errors"
 
     push = HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
-                      notify_cron=resolver, schedule=lambda d, f: None)
+                      notify_automation=resolver, schedule=lambda d, f: None)
     old = threading.Thread(target=push.pre_llm_call, kwargs=dict(session_id="s", platform="desktop"))
     old.start()
     assert started.wait(5)
@@ -974,14 +1049,14 @@ def test_stale_commit_after_seal_does_not_resurrect_progress(keys, sender):
     started = threading.Event()
     release = threading.Event()
 
-    def resolver():
+    def resolver(platform):
         if phase["name"] == "stale":
             started.set()
             release.wait(5)
         return "errors"
 
     push = HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
-                      notify_cron=resolver, schedule=lambda d, f: None)
+                      notify_automation=resolver, schedule=lambda d, f: None)
     old = threading.Thread(target=push.pre_llm_call, kwargs=dict(session_id="s", platform="desktop"))
     old.start()
     assert started.wait(5)
@@ -1005,14 +1080,14 @@ def test_uncommitted_automation_parent_still_gates_child_under_off(keys, sender)
     started = threading.Event()
     release = threading.Event()
 
-    def resolver():
+    def resolver(platform):
         if phase["name"] == "parent":
             started.set()
             release.wait(5)
         return "off"
 
     push = HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
-                      notify_cron=resolver, schedule=lambda d, f: None)
+                      notify_automation=resolver, schedule=lambda d, f: None)
     parent = threading.Thread(target=push.pre_llm_call, kwargs=dict(session_id="parent", platform="cron"))
     parent.start()
     assert started.wait(5)
@@ -1031,14 +1106,14 @@ def test_uncommitted_parent_unset_keeps_todays_push(keys, sender):
     started = threading.Event()
     release = threading.Event()
 
-    def resolver():
+    def resolver(platform):
         if phase["name"] == "parent":
             started.set()
             release.wait(5)
         return None
 
     push = HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
-                      notify_cron=resolver, schedule=lambda d, f: None)
+                      notify_automation=resolver, schedule=lambda d, f: None)
     parent = threading.Thread(target=push.pre_llm_call, kwargs=dict(session_id="parent", platform="cron"))
     parent.start()
     assert started.wait(5)
@@ -1075,7 +1150,7 @@ def test_new_claim_invalidates_the_previous_pin_when_the_resolve_is_abandoned(ke
     started = threading.Event()
     release = threading.Event()
 
-    def resolver():
+    def resolver(platform):
         if phase["name"] == "turn2":
             started.set()
             release.wait(5)
@@ -1085,7 +1160,7 @@ def test_new_claim_invalidates_the_previous_pin_when_the_resolve_is_abandoned(ke
         return first
 
     push = HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
-                      notify_cron=resolver, schedule=lambda d, f: None)
+                      notify_automation=resolver, schedule=lambda d, f: None)
     run_turn(push, session_id="s", platform="cron")  # turn 1 completes under `first`
     sender.events.clear()
     phase["name"] = "turn2"
@@ -1115,14 +1190,14 @@ def test_abandoned_resolve_keeps_default_interactive_progress(keys, sender, end,
     started = threading.Event()
     release = threading.Event()
 
-    def resolver():
+    def resolver(platform):
         if phase["name"] == "pre":
             started.set()
             release.wait(5)
         return "errors"
 
     push = HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
-                      notify_cron=resolver, schedule=lambda d, f: None)
+                      notify_automation=resolver, schedule=lambda d, f: None)
     old = threading.Thread(target=push.pre_llm_call, kwargs=dict(session_id="s", platform="desktop"))
     old.start()
     assert started.wait(5)
@@ -1144,7 +1219,7 @@ def test_seal_orphan_verdict_uses_its_own_resolved_mode_not_a_newer_claim(keys, 
     started = threading.Event()
     release = threading.Event()
 
-    def resolver():
+    def resolver(platform):
         if phase["name"] == "seal":
             started.set()
             release.wait(5)
@@ -1154,7 +1229,7 @@ def test_seal_orphan_verdict_uses_its_own_resolved_mode_not_a_newer_claim(keys, 
         return "errors"
 
     push = HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
-                      notify_cron=resolver, schedule=lambda d, f: None)
+                      notify_automation=resolver, schedule=lambda d, f: None)
     # Parent never tracked: under errors the orphan gets no marker; lineage stays unknown.
     push.subagent_start(parent_session_id="ghost", child_session_id="child")
     push.post_llm_call(session_id="child", user_message="q", assistant_response="Done.",
@@ -1194,11 +1269,11 @@ def test_pinned_seal_snapshots_mode_before_progress_io(keys, sender):
     started = threading.Event()
     release = threading.Event()
 
-    def resolver():
+    def resolver(platform):
         return "off" if phase["name"] == "first" else "all"
 
     push = HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
-                      notify_cron=resolver, schedule=lambda d, f: None)
+                      notify_automation=resolver, schedule=lambda d, f: None)
     push.pre_llm_call(session_id="s", platform="cron")  # pins off
     push.post_llm_call(session_id="s", user_message="q", assistant_response="Done.", platform="cron")
     original = push._emit_progress
@@ -1233,11 +1308,11 @@ def test_turn_without_a_claim_re_resolves_at_seal(keys, sender, first, second, e
     # the pin's turn, not just `pinned`, and re-resolve the CURRENT config. Thread-free.
     phase = {"name": "t1"}
 
-    def resolver():
+    def resolver(platform):
         return first if phase["name"] == "t1" else second
 
     push = HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
-                      notify_cron=resolver, schedule=lambda d, f: None)
+                      notify_automation=resolver, schedule=lambda d, f: None)
     run_turn(push, session_id="s", platform="cron")  # turn 1 claims and pins `first`
     sender.events.clear()
     phase["name"] = "t2"
@@ -1268,11 +1343,11 @@ def test_orphan_child_claim_defers_running_under_a_flipped_off(keys, sender):
     # which gates it under the resolved off — no transient leak.
     phase = {"name": "spawn"}
 
-    def resolver():
+    def resolver(platform):
         return "errors" if phase["name"] == "spawn" else "off"
 
     push = HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
-                      notify_cron=resolver, schedule=lambda d, f: None)
+                      notify_automation=resolver, schedule=lambda d, f: None)
     push.subagent_start(parent_session_id="ghost", child_session_id="child-1")
     phase["name"] = "child"
     run_turn(push, session_id="child-1", platform="subagent")
