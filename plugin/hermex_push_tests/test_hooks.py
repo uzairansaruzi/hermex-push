@@ -520,6 +520,99 @@ def test_reader_resolves_each_platform_key_independently(monkeypatch):
     assert notify_mode_from_config("desktop") is None
 
 
+@pytest.mark.parametrize("cron,kanban,parent_platform,expect_reply",
+                         [("off", "all", "kanban", True), ("all", "errors", "cron", True),
+                          ("all", "off", "kanban", False)])
+def test_reappeared_parent_overrides_the_cron_fail_closed_marker(
+        keys, sender, cron, kanban, parent_platform, expect_reply):
+    # sol/kimi/glm split finding: parent evicted at spawn gives the child a cron=off fail-closed
+    # marker; when the real parent is re-tracked before the child's turn, the child must inherit
+    # the parent's OWN platform knob (asymmetric knobs included), not stay stranded under cron.
+    push = _push_modes(keys, sender, cron, kanban)
+    push.pre_llm_call(session_id="parent", platform=parent_platform)
+    for i in range(MAX_TRACKED_SESSIONS):
+        push.pre_llm_call(session_id=f"flood-{i}", platform="desktop")
+    push.subagent_start(parent_session_id="parent", child_session_id="child")
+    push.pre_llm_call(session_id="parent", platform=parent_platform)  # parent re-tracked
+    run_turn(push, session_id="child", platform="subagent")
+    assert push._sessions["child"]["inherited"] == parent_platform
+    assert push._sessions["child"]["lineage_seen"] is True
+    replies = [e["kind"] for e in notifications(sender) if e["session_id"] == "child"]
+    assert (replies == ["reply"]) is expect_reply
+
+
+def test_stale_seal_does_not_clobber_a_newer_platforms_pin(keys, sender):
+    # sol split finding 2: an unpinned cron seal (mode all) resolves while a newer kanban claim
+    # pins off. The seal must not write its stale mode back over the newer pin, or a later
+    # approval leaks under notify_kanban=off.
+    import threading
+    phase = {"name": "setup"}
+    started = threading.Event()
+    release = threading.Event()
+
+    def resolver(platform):
+        if phase["name"] == "seal" and platform == "cron":
+            started.set()
+            release.wait(5)
+            return "all"
+        if phase["name"] == "new":
+            return "off" if platform == "kanban" else "all"
+        return "all"
+
+    push = HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
+                      notify_automation=resolver, schedule=lambda d, f: None)
+    push.pre_llm_call(session_id="s", platform="cron")
+    push.post_llm_call(session_id="s", user_message="old", assistant_response="old reply",
+                       platform="cron")
+    push._sessions["s"]["pin_turn"] = -1  # model a skipped/stale claim pin
+    phase["name"] = "seal"
+    t = threading.Thread(target=push.on_session_end, kwargs=dict(
+        session_id="s", completed=True, turn_id="old", platform="cron"))
+    t.start()
+    assert started.wait(5)
+    phase["name"] = "new"
+    push.pre_llm_call(session_id="s", platform="kanban")  # newer claim pins kanban off
+    release.set()
+    t.join(5)
+    assert push._sessions["s"]["mode"] == "off"  # newer pin preserved
+    push.pre_approval_request(command="echo ok", description="probe", session_id="s",
+                              surface="cli", request_id="r")
+    assert "approval" not in [e["kind"] for e in notifications(sender)]
+
+
+@pytest.mark.parametrize("cron,kanban", [("all", "off"), (None, "off"), ("off", "all")])
+@pytest.mark.parametrize("failed", [False, True])
+def test_orphan_synthetic_marker_does_not_confirm_a_grandchild(keys, sender, cron, kanban, failed):
+    # kimi/glm split finding: an unknown-lineage orphan's inherited="cron" is a synthetic fail-closed
+    # marker, not real cron lineage. A grandchild delegated from it must stay unknown-lineage and
+    # re-combine the knobs (the off knob silences it), not read only cron and leak. Covers reply and
+    # failed turns, cron unset, and both knob orientations (glm orderings G1-G5).
+    push = _push_modes(keys, sender, cron, kanban)
+    push.subagent_start(parent_session_id="evicted-parent", child_session_id="orphan")
+    run_turn(push, session_id="orphan", platform="subagent")
+    push.subagent_start(parent_session_id="orphan", child_session_id="grandchild")
+    assert push._sessions["grandchild"]["lineage_seen"] is False
+    push.pre_llm_call(session_id="grandchild", platform="subagent", user_message="do it")
+    if not failed:
+        push.post_llm_call(session_id="grandchild", user_message="do it",
+                           assistant_response="Done.", platform="subagent")
+    push.on_session_end(session_id="grandchild", completed=not failed, interrupted=False,
+                        failed=failed, turn_id="t", platform="subagent",
+                        turn_exit_reason="boom" if failed else "")
+    assert [e for e in sender.events if e["session_id"] == "grandchild"] == []
+
+
+def test_confirmed_cron_grandchild_still_pushes_under_all(keys, sender):
+    # Control for the above: a CONFIRMED cron lineage (root cron -> child -> grandchild) must keep
+    # pushing under cron=all; the synthetic-marker guard must not over-suppress real lineage.
+    push = _push_modes(keys, sender, "all", "off")
+    push.pre_llm_call(session_id="root", platform="cron")
+    push.subagent_start(parent_session_id="root", child_session_id="child")
+    push.subagent_start(parent_session_id="child", child_session_id="grandchild")
+    run_turn(push, session_id="grandchild", platform="subagent")
+    assert "reply" in [e["kind"] for e in notifications(sender) if e["session_id"] == "grandchild"]
+
+
 def test_interrupted_cron_turn_under_all_sends_only_progress(push_with, sender):
     push = push_with("all")
     push.pre_llm_call(session_id="local-1f7a8d60", platform="cron")

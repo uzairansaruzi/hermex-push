@@ -335,19 +335,25 @@ class HermexPush:
         record = self._sessions.get(session_id)
         if record is None:
             return platform
+        is_child = record["subagent"] and record["parent"]
+        parent = self._sessions.get(record["parent"]) if is_child else None
+        # A reappeared CONFIRMED parent overrides any fail-closed marker: confirm the REAL
+        # platform's lineage so a kanban child is not stranded under a cron=off marker. An
+        # unconfirmed orphan parent carries only a synthetic marker, so it must not re-confirm
+        # a grandchild (which would read one knob and bypass the combine that silenced it).
+        if parent is not None and parent["explicit"] \
+                and (not parent["subagent"] or parent["lineage_seen"]):
+            name = (parent["inherited"] or parent["platform"]).strip().lower()
+            if name in AUTOMATION_PLATFORMS:
+                record["inherited"] = name
+                record["lineage_seen"] = True
+                return name
         if record["inherited"]:
-            return record["inherited"]
-        if record["subagent"] and record["parent"]:
-            parent = self._sessions.get(record["parent"])
-            if parent is not None and parent["explicit"]:
-                name = (parent["inherited"] or parent["platform"]).strip().lower()
-                if name in AUTOMATION_PLATFORMS:
-                    record["inherited"] = name
-                    return name
-            elif parent is None and record["explicit"] and record["mode"] == "off" \
-                    and not record["lineage_seen"]:
-                record["inherited"] = "cron"  # lineage never observed; fail closed under explicit off
-                return "cron"
+            return record["inherited"]  # confirmed inheritance, or a fail-closed orphan marker
+        if is_child and parent is None and record["explicit"] and record["mode"] == "off" \
+                and not record["lineage_seen"]:
+            record["inherited"] = "cron"  # lineage never observed; fail closed under explicit off
+            return "cron"
         return platform
 
     def _seal_gate(self, session_id: str, platform: str, seal_mode: tuple[str, bool]) -> str:
@@ -356,17 +362,18 @@ class HermexPush:
         record = self._sessions.get(session_id)
         if record is None:
             return platform
+        is_child = record["subagent"] and record["parent"]
+        parent = self._sessions.get(record["parent"]) if is_child else None
+        if parent is not None and parent["explicit"] \
+                and (not parent["subagent"] or parent["lineage_seen"]):
+            name = (parent["inherited"] or parent["platform"]).strip().lower()
+            if name in AUTOMATION_PLATFORMS:
+                return name  # reappeared confirmed parent overrides a fail-closed marker
         if record["inherited"]:
             return record["inherited"]
-        if record["subagent"] and record["parent"]:
-            parent = self._sessions.get(record["parent"])
-            if parent is not None and parent["explicit"]:
-                name = (parent["inherited"] or parent["platform"]).strip().lower()
-                if name in AUTOMATION_PLATFORMS:
-                    return name
-            elif parent is None and seal_mode[1] and seal_mode[0] == "off" \
-                    and not record["lineage_seen"]:
-                return "cron"  # lineage never observed; the ending turn resolved explicit off
+        if is_child and parent is None and seal_mode[1] and seal_mode[0] == "off" \
+                and not record["lineage_seen"]:
+            return "cron"  # lineage never observed; the ending turn resolved explicit off
         return platform
 
     def _notify(self, kind: str, session_id: str, event_ref: str,
@@ -575,7 +582,11 @@ class HermexPush:
                 seal_mode = (raw if raw in NOTIFY_CRON_MODES else "errors", raw is not None)
                 with self._lock:
                     record = self._sessions.get(session_id)
-                    if record is not None and record["pin_turn"] != current_turn:
+                    # Only pin the consumed turn if no newer claim has pinned it or a later turn.
+                    # `!= current_turn` would also match a NEWER claim's later pin_turn and let this
+                    # stale seal clobber it (leaking events under the newer platform's off). `<`
+                    # writes solely when the pin is still older than the turn this seal consumed.
+                    if record is not None and record["pin_turn"] < current_turn:
                         record["mode"], record["explicit"] = seal_mode
                         record["pinned"] = True
                         record["pin_turn"] = current_turn
@@ -685,19 +696,31 @@ class HermexPush:
                 # until the user touches the knob. The host payload carries parent_session_id.
                 parent = self._sessions.get(parent_session_id) if parent_session_id else None
                 parent_platform = ""
+                # A root automation session is confirmed by its platform; a delegated child is
+                # confirmed only by observed lineage. An unconfirmed orphan's inherited="cron"
+                # is a synthetic fail-closed marker, NOT real cron lineage, so it must not
+                # propagate to a grandchild as confirmed (which would read only cron and bypass
+                # the kanban=off that silenced the orphan).
+                parent_confirmed = False
+                unresolved_automation = False
                 if parent is not None:
-                    # Spawn observed the parent: a later eviction must not reclassify this child
-                    # as unknown-lineage (a desktop parent's child keeps pushing under off).
-                    child["lineage_seen"] = True
-                    parent_platform = (parent["inherited"] or parent["platform"]).strip().lower()
-                    if parent["explicit"] and parent_platform in AUTOMATION_PLATFORMS:
-                        child["inherited"] = parent_platform
-                # An automation parent whose pin has not committed yet (abandoned pre_llm_call)
-                # is present-but-unresolved, not "missing": re-resolve here so an explicit off
-                # still gates the child. subagent_start runs on the caller thread, unbounded.
-                unresolved_automation = (parent is not None and not parent["explicit"]
-                                         and parent_platform in AUTOMATION_PLATFORMS)
-                orphan = bool(parent_session_id) and (parent is None or unresolved_automation)
+                    parent_confirmed = not parent["subagent"] or parent["lineage_seen"]
+                    if parent_confirmed:
+                        # Spawn observed a confirmed parent: a later eviction must not reclassify
+                        # this child as unknown-lineage (a desktop parent's child keeps pushing).
+                        child["lineage_seen"] = True
+                        parent_platform = (parent["inherited"] or parent["platform"]).strip().lower()
+                        if parent["explicit"] and parent_platform in AUTOMATION_PLATFORMS:
+                            child["inherited"] = parent_platform
+                    # An automation parent whose pin has not committed yet (abandoned pre_llm_call)
+                    # is present-but-unresolved, not "missing": re-resolve here so an explicit off
+                    # still gates the child. subagent_start runs on the caller thread, unbounded.
+                    unresolved_automation = (parent_confirmed and not parent["explicit"]
+                                             and parent_platform in AUTOMATION_PLATFORMS)
+                # An unconfirmed-orphan parent leaves the grandchild's lineage unknown too.
+                unknown_parent = parent is not None and not parent_confirmed
+                orphan = bool(parent_session_id) and (
+                    parent is None or unresolved_automation or unknown_parent)
             if orphan:
                 raw = (self._notify_automation(parent_platform)
                        if parent_platform in AUTOMATION_PLATFORMS else self._resolve_orphan())
