@@ -7,9 +7,10 @@ or ``turn_error`` (or nothing, for an interrupted turn or a reply the agent mark
 ``pre_approval_request`` observer, questions from ``pre_tool_call`` on the ``clarify`` tool.
 Every callback swallows its own errors: a push must never break a turn. A session whose
 platform was never seen gets nothing (fail closed), so an evicted chat-platform session can
-never be pushed to the phone by mistake. The profile's ``notify_cron`` setting (off | errors |
-all, default errors) governs automation banners; it is resolved on the scoped hook thread at
-``pre_llm_call`` and pinned for the turn, so the unscoped flush timer never reads config.
+never be pushed to the phone by mistake. The profile's ``notify_cron`` and ``notify_kanban``
+settings (each off | errors | all, default errors) govern automation banners per platform; each
+is resolved on the scoped hook thread at ``pre_llm_call`` and pinned for the turn, so the
+unscoped flush timer never reads config.
 """
 
 from __future__ import annotations
@@ -329,8 +330,9 @@ class HermexPush:
 
     def _gate_platform(self, session_id: str, platform: str) -> str:
         """A delegated child of an automation session gates as automation when the profile set
-        ``notify_cron`` explicitly (``subagent_start`` records the inheritance); otherwise the
-        session's own platform decides. Lineage is re-derived lazily so a parent that was
+        that platform's knob (``notify_cron``/``notify_kanban``) explicitly (``subagent_start``
+        records the inheritance); otherwise the session's own platform decides. Lineage is
+        re-derived lazily so a parent that was
         evicted at spawn time but tracked again later still gates the child."""
         record = self._sessions.get(session_id)
         if record is None:
@@ -691,9 +693,9 @@ class HermexPush:
                 child["subagent"] = True
                 child["parent"] = parent_session_id or ""
                 # Migration-guarded inheritance (host convention for changed defaults): only an
-                # explicitly set notify_cron gates delegated children as automation. Unset keeps
-                # 0.7.3 behavior — children of cron jobs push — so upgrading changes nothing
-                # until the user touches the knob. The host payload carries parent_session_id.
+                # explicitly set notify_cron/notify_kanban gates delegated children as automation.
+                # Unset keeps 0.7.3 behavior — children of cron jobs push — so upgrading changes
+                # nothing until the user touches the knob. The host payload carries parent_session_id.
                 parent = self._sessions.get(parent_session_id) if parent_session_id else None
                 parent_platform = ""
                 # A root automation session is confirmed by its platform; a delegated child is

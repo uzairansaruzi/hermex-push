@@ -8,7 +8,8 @@ Group rooms (``bot_room``) and other clients stay ``other``. Chat platforms that
 natively are skipped, as are cron and kanban sessions, which never have a human waiting on a
 phone — except a failed automation turn: ``turn_error`` is the one banner an automation still
 deserves by default, because nothing else surfaces a broken run on the phone. The profile's
-``notify_cron`` setting (off | errors | all) governs that default; see ``automation_allows``.
+``notify_cron``/``notify_kanban`` settings (each off | errors | all) govern that default per
+platform; see ``automation_allows``.
 """
 
 from __future__ import annotations
