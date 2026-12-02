@@ -17,6 +17,7 @@ import os
 import threading
 import time
 from collections import OrderedDict
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from . import PLUGIN_NAME, RELAY_URL_ENV
@@ -76,13 +77,35 @@ def relay_url_from_env() -> str:
     return value
 
 
-def automation_mode(platform: str) -> str:
-    """The Profile's ``notify_cron`` or ``notify_kanban`` setting. Hook threads run under the
-    session's Profile scope, so this reads that Profile's config.yaml; anything unreadable or
-    unrecognized is ``errors``, the default."""
+# The Hermes home this copy is installed in (<home>/plugins/<dir>/hermex_push), or None for a
+# checkout or a package install.
+_PACKAGE = Path(__file__).parent
+INSTALL_HOME: Optional[Path] = _PACKAGE.parents[2] if _PACKAGE.parents[1].name == "plugins" else None
+
+
+def _install_config() -> dict:
+    """The config of the Profile this copy is installed in, the only one whose Plugins screen
+    lists it; without an install home, or on a host without the override, the scoped Profile's."""
+    from hermes_cli.config import load_config_readonly
+    if INSTALL_HOME is None:
+        return load_config_readonly()
     try:
-        from hermes_cli.config import load_config_readonly
-        entry = load_config_readonly().get("plugins", {}).get("entries", {}).get(PLUGIN_NAME) or {}
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    except ImportError:
+        return load_config_readonly()
+    token = set_hermes_home_override(INSTALL_HOME)
+    try:
+        return load_config_readonly()
+    finally:
+        reset_hermes_home_override(token)
+
+
+def automation_mode(platform: str) -> str:
+    """The host's ``notify_cron`` or ``notify_kanban`` setting, saved in the Profile hermex-push
+    is installed in and applied to every Profile it serves; anything unreadable or unrecognized
+    is ``errors``, the default."""
+    try:
+        entry = _install_config().get("plugins", {}).get("entries", {}).get(PLUGIN_NAME) or {}
         raw = (entry.get("settings") or {}).get(f"notify_{platform}")
     except (Exception, SystemExit):  # the host's ConfigBackendUnavailable is a SystemExit
         return "errors"
@@ -239,8 +262,8 @@ class HermexPush:
         return should_notify(session_id, automation[0], kind, automation[1])
 
     def _refresh_automation(self, session_id: str, platform: str) -> None:
-        """Re-read a cron or kanban session's setting at each turn boundary, on the hook thread;
-        the progress flush timer runs outside any Profile scope and only reads the result."""
+        """Re-read a cron or kanban session's setting at each turn boundary; the progress flush
+        timer only reads the result."""
         name = (platform or "").strip().lower()
         if name not in AUTOMATION_PLATFORMS:
             return
