@@ -84,20 +84,19 @@ INSTALL_HOME: Optional[Path] = _PACKAGE.parents[2] if _PACKAGE.parents[1].name =
 
 
 def _install_config() -> dict:
-    """The config of the Profile this copy is installed in, the only one whose Plugins screen
-    lists it; without an install home, or on a host without the override, the scoped Profile's."""
+    """The config file of the Profile this copy is installed in, the only one whose Plugins
+    screen lists it. Read as the file, not through ``load_config``, which answers a safe worker
+    with its frozen session config. Without an install home or the file reader, the scoped
+    Profile's config."""
+    if INSTALL_HOME is not None:
+        try:
+            from hermes_cli.config_backend import read_config_doc_readonly
+        except ImportError:
+            pass
+        else:
+            return read_config_doc_readonly(INSTALL_HOME / "config.yaml") or {}
     from hermes_cli.config import load_config_readonly
-    if INSTALL_HOME is None:
-        return load_config_readonly()
-    try:
-        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-    except ImportError:
-        return load_config_readonly()
-    token = set_hermes_home_override(INSTALL_HOME)
-    try:
-        return load_config_readonly()
-    finally:
-        reset_hermes_home_override(token)
+    return load_config_readonly()
 
 
 def automation_mode(platform: str) -> str:

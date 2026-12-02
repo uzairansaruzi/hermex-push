@@ -155,6 +155,8 @@ def test_every_profile_follows_the_installed_profiles_setting(hermes_home, keys,
         push.on_session_end(session_id=session_id, platform="cron", completed=True, turn_id="t1")
 
     monkeypatch.setattr("hermex_push.hooks.INSTALL_HOME", homes["alpha"])
+    frozen = {"plugins": {"entries": {"hermex-push": {"settings": {"notify_cron": "off"}}}}}
+    monkeypatch.setattr("hermes_cli.config._worker_config_snapshot", lambda: frozen)
     monkeypatch.setenv("HERMES_HOME", str(homes["beta"]))
     cron_turn("local-bbb")
     assert [e["kind"] for _, e in sender.events if e["kind"] != "progress"] == ["reply"]
