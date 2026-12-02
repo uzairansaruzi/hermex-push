@@ -18,7 +18,7 @@ requires_env:
     description: "Base URL of the hermex-push relay (e.g. https://push.example.com)"
     prompt: "hermex-push relay URL"
     password: false
-# Optional behavior setting, surfaced in Desktop Settings → Plugins and `hermes plugins config`;
+# Optional behavior settings, surfaced in Hermex and Desktop under Settings → Plugins;
 # stored under plugins.entries.hermex-push.settings in the profile's config.yaml.
 config_schema:
   notify_cron:

@@ -203,8 +203,7 @@ Cron `deliver: hermex` and the `input`, `delivery` and `system` kinds are V1.1
 
 Scheduled jobs (platform `cron`) and kanban workers (platform `kanban`) each have a setting:
 `notify_cron` and `notify_kanban`. Change them in Hermex under Settings → Plugins → Hermex Push,
-in Desktop Settings → Plugins, with `hermes plugins config hermex-push`, or in the Profile's
-`config.yaml`:
+in Desktop Settings → Plugins, or in the Profile's `config.yaml`:
 
 ```yaml
 plugins:

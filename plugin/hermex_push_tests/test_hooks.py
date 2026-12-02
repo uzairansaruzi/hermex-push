@@ -410,6 +410,12 @@ def test_a_tasks_subagent_follows_the_tasks_setting(keys, sender):
     assert sender.events == []
 
 
+def test_notify_cron_all_still_drops_a_reply_cron_would_not_deliver(keys, sender):
+    run_turn(automation_push(keys, sender, cron="all"), session_id="local-1", platform="cron",
+             reply="Nothing changed.\n[SILENT]")
+    assert notifications(sender) == []
+
+
 @pytest.mark.parametrize("stored, mode", [({"notify_cron": False}, "off"), ({"notify_cron": "ALL"}, "all"),
                                           ({"notify_cron": "loud"}, "errors"), ({}, "errors")])
 def test_automation_mode_reads_the_profile_setting(monkeypatch, stored, mode):

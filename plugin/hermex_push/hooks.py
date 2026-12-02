@@ -25,7 +25,7 @@ from .payload import notify_event, preview, progress_event
 from .privacy import keyed_id
 from .progress import ProgressCoalescer, ProgressSnapshot
 from .relay import RelaySender, ResultFn, allowed_relay_url, notify_url
-from .silence import is_intentional_silence_response, strip_trailing_silence_marker
+from .silence import is_autonomous_silence_response, is_intentional_silence_response, strip_trailing_silence_marker
 from .sources import AUTOMATION_MODES, AUTOMATION_PLATFORMS, coarse_source, should_notify
 
 logger = logging.getLogger("hermex_push")
@@ -133,6 +133,13 @@ def clarify_question(args: Optional[dict[str, Any]]) -> str:
     return str(args.get("question") or "") or "The agent has a question for you."
 
 
+# Delegated child session -> its parent's (automation platform, mode), or None. Shared by every
+# Profile's HermexPush: a child delegated to another Profile runs its turns there, while
+# subagent_start fires on the parent's.
+_DELEGATED = _Recent()
+_DELEGATED_LOCK = threading.Lock()
+
+
 class HermexPush:
     # Marks this plugin's hook callbacks across module copies (see ``scopes``).
     is_hermex_push = True
@@ -158,9 +165,7 @@ class HermexPush:
         self._keys: Optional[Keys] = None
         self._platform_by_session = _Recent()
         self._reply_by_session = _Recent()
-        self._subagent_sessions = _Recent()
-        # session_id -> (automation platform, mode); a Task's subagents inherit their parent's.
-        self._automation = _Recent()
+        self._automation = _Recent()  # cron/kanban session_id -> (platform, mode)
         self._progress = ProgressCoalescer()
         self._flush_at: Optional[float] = None  # when the armed flush fires; None when unarmed
         self._flush_timer: Optional[threading.Timer] = None
@@ -215,10 +220,20 @@ class HermexPush:
 
     def _session(self, session_id: str) -> tuple[str, str, bool]:
         platform = self._platform_by_session.get(session_id, "")
-        return platform, coarse_source(platform), session_id in self._subagent_sessions
+        with _DELEGATED_LOCK:
+            is_subagent = session_id in _DELEGATED
+        return platform, coarse_source(platform), is_subagent
+
+    def _automation_of(self, session_id: str) -> Optional[tuple[str, str]]:
+        with self._lock:
+            own = self._automation.get(session_id)
+        if own is not None:
+            return own
+        with _DELEGATED_LOCK:
+            return _DELEGATED.get(session_id)
 
     def _gate(self, session_id: str, platform: str, kind: Optional[str]) -> bool:
-        automation = self._automation.get(session_id)
+        automation = self._automation_of(session_id)
         if automation is None:
             return should_notify(session_id, platform, kind)
         return should_notify(session_id, automation[0], kind, automation[1])
@@ -227,14 +242,11 @@ class HermexPush:
         """Re-read a cron or kanban session's setting at each turn boundary, on the hook thread;
         the progress flush timer runs outside any Profile scope and only reads the result."""
         name = (platform or "").strip().lower()
-        with self._lock:
-            known = self._automation.get(session_id)
-        automation = name if name in AUTOMATION_PLATFORMS else (known[0] if known else "")
-        if not automation:
+        if name not in AUTOMATION_PLATFORMS:
             return
-        mode = self._notify_mode(automation)
+        mode = self._notify_mode(name)
         with self._lock:
-            self._automation.remember(session_id, (automation, mode))
+            self._automation.remember(session_id, (name, mode))
 
     def _notify(self, kind: str, session_id: str, event_ref: str, **content: Any) -> None:
         """Seal one banner. ``content`` is the ``preview`` fields besides the title, which is
@@ -368,7 +380,9 @@ class HermexPush:
                              body=turn_exit_reason or "The agent stopped without finishing.")
             elif completed and captured is not None:
                 user_message, reply = captured
-                if not is_intentional_silence_response(reply):
+                silent = (is_autonomous_silence_response if self._automation_of(session_id)
+                          else is_intentional_silence_response)
+                if not silent(reply):
                     self._notify("reply", session_id, ref, subtitle=user_message,
                                  body=strip_trailing_silence_marker(reply))
         except Exception:
@@ -441,8 +455,6 @@ class HermexPush:
     def subagent_start(self, *, child_session_id: Optional[str] = None, parent_session_id: str = "",
                        **_: Any) -> None:
         if child_session_id:
-            with self._lock:
-                self._subagent_sessions.remember(child_session_id, True)
-                parent = self._automation.get(parent_session_id)
-                if parent is not None:
-                    self._automation.remember(child_session_id, parent)
+            parent = self._automation_of(parent_session_id)
+            with _DELEGATED_LOCK:
+                _DELEGATED.remember(child_session_id, parent)

@@ -12,6 +12,13 @@ from hermex_push.relay import RelaySender  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
+def forget_delegated_sessions():
+    from hermex_push import hooks
+    yield
+    hooks._DELEGATED.clear()
+
+
+@pytest.fixture(autouse=True)
 def hermes_home(tmp_path, monkeypatch):
     home = tmp_path / ".hermes"
     home.mkdir()

@@ -114,6 +114,27 @@ def test_a_failing_push_never_breaks_the_hosts_hooks(served):
     assert manager.invoke_hook("pre_llm_call", session_id="s", platform="tui") == ["host result"]
 
 
+def test_a_task_delegating_to_another_profile_keeps_its_setting(keys, sender):
+    state = {"profile": "ops"}
+
+    def make_push(profile):
+        return HermexPush(profile=profile, sender=sender, keys_loader=lambda: keys,
+                          relay_url=lambda: "https://relay.test/", schedule=lambda delay, fn: None,
+                          notify_mode=lambda platform: "off")
+
+    manager_class = type("PluginManager", (DispatchMixin,), {"__init__": manager_init})
+    undo = serve_every_profile(manager_class, lambda: state["profile"], make_push)
+    try:
+        manager = manager_class()
+        manager.invoke_hook("pre_llm_call", session_id="local-job", platform="cron")
+        manager.invoke_hook("subagent_start", parent_session_id="local-job", child_session_id="child")
+        state["profile"] = "research"
+        run_turn(manager, "child")
+        assert sender.events == []
+    finally:
+        undo()
+
+
 def test_each_profile_reads_its_own_notify_cron(hermes_home, keys, sender, monkeypatch):
     pytest.importorskip("hermes_cli.plugins_state")
     import yaml

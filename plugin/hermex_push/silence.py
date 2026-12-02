@@ -36,8 +36,22 @@ def _strip_trailing_marker(text: Any) -> Any:
     return head.rstrip() if head.strip() and _is_silence(tail) else text
 
 
+def _is_autonomous_silence(text: Any) -> bool:
+    """Cron's looser rule: a marker on the first or last line, or a reply opening with ``[SILENT]``."""
+    stripped = text.strip() if isinstance(text, str) else ""
+    lines = [line for line in stripped.splitlines() if line.strip()]
+    brackets = tuple(marker for marker in _MARKERS if marker.startswith("["))
+    return bool(lines) and (stripped.upper().startswith(brackets)
+                            or any(_is_silence(c) for c in (stripped, lines[0], lines[-1])))
+
+
 try:
     from gateway.response_filters import is_intentional_silence_response, strip_trailing_silence_marker
 except ImportError:
     is_intentional_silence_response = _is_silence
     strip_trailing_silence_marker = _strip_trailing_marker
+
+try:
+    from gateway.response_filters import is_autonomous_silence_response
+except ImportError:
+    is_autonomous_silence_response = _is_autonomous_silence
