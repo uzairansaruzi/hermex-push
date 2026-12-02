@@ -199,6 +199,31 @@ because the install key travels in the URL path. Redirects from the relay are re
 Cron `deliver: hermex` and the `input`, `delivery` and `system` kinds are V1.1
 ([hermex#566](https://github.com/uzairansaruzi/hermex/issues/566)).
 
+## Cron and kanban notifications
+
+Scheduled jobs (platform `cron`) and kanban workers (platform `kanban`) each have a setting:
+`notify_cron` and `notify_kanban`. Change them in Hermex under Settings → Plugins → Hermex Push,
+in Desktop Settings → Plugins, or in the Profile's `config.yaml`:
+
+```yaml
+plugins:
+  entries:
+    hermex-push:
+      settings:
+        notify_cron: "off"
+        notify_kanban: "all"
+```
+
+| Setting | Replies | Failures | Live Activity |
+|---|---|---|---|
+| `off` | – | – | – |
+| `errors` (default) | – | ✓ | – |
+| `all` | ✓ | ✓ | ✓ |
+
+A subagent started by a job follows that job's setting. A reply the agent marks `[SILENT]` never
+pushes. Each Profile has its own settings, read at the start and end of every turn. Quote `"off"`
+when editing YAML by hand; an unrecognized value means `errors`.
+
 ## Development
 
 ```sh

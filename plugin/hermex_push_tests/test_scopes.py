@@ -112,3 +112,63 @@ def test_a_failing_push_never_breaks_the_hosts_hooks(served):
     served["undo"]()
     served["undo"] = serve_every_profile(served["class"], lambda: "code-man", broken)
     assert manager.invoke_hook("pre_llm_call", session_id="s", platform="tui") == ["host result"]
+
+
+def test_a_task_delegating_to_another_profile_keeps_its_setting(keys, sender):
+    state = {"profile": "ops"}
+
+    def make_push(profile):
+        return HermexPush(profile=profile, sender=sender, keys_loader=lambda: keys,
+                          relay_url=lambda: "https://relay.test/", schedule=lambda delay, fn: None,
+                          notify_mode=lambda platform: "off" if profile == "ops" else "all")
+
+    manager_class = type("PluginManager", (DispatchMixin,), {"__init__": manager_init})
+    undo = serve_every_profile(manager_class, lambda: state["profile"], make_push)
+    try:
+        manager = manager_class()
+        manager.invoke_hook("pre_llm_call", session_id="local-job", platform="cron")
+        manager.invoke_hook("subagent_start", parent_session_id="local-job", child_session_id="child")
+        state["profile"] = "research"
+        run_turn(manager, "child")
+        assert sender.events == []
+    finally:
+        undo()
+
+
+def test_each_profile_reads_its_own_notify_cron(hermes_home, keys, sender, monkeypatch):
+    pytest.importorskip("hermes_cli.plugins_state")
+    import yaml
+    homes = {}
+    for name, mode in (("alpha", "all"), ("beta", "off")):
+        home = hermes_home / "profiles" / name
+        home.mkdir(parents=True)
+        (home / "config.yaml").write_text(yaml.safe_dump(
+            {"plugins": {"entries": {"hermex-push": {"settings": {"notify_cron": mode}}}}}))
+        homes[name] = home
+    push = HermexPush(sender=sender, keys_loader=lambda: keys,
+                      relay_url=lambda: "https://relay.test/", schedule=lambda d, f: None)
+
+    def cron_turn(session_id):
+        push.pre_llm_call(session_id=session_id, platform="cron")
+        push.post_llm_call(session_id=session_id, platform="cron", user_message="hi",
+                           assistant_response="A report.")
+        push.on_session_end(session_id=session_id, platform="cron", completed=True, turn_id="t1")
+
+    monkeypatch.setenv("HERMES_HOME", str(homes["alpha"]))
+    cron_turn("local-aaa")
+    assert [e["kind"] for _, e in sender.events if e["kind"] != "progress"] == ["reply"]
+    sender.events.clear()
+    monkeypatch.setenv("HERMES_HOME", str(homes["beta"]))
+    cron_turn("local-bbb")
+    assert sender.events == []
+
+
+def test_a_config_outage_never_breaks_a_served_hook(served, monkeypatch):
+    backend = pytest.importorskip("hermes_cli.config_backend")
+
+    def outage():
+        raise backend.ConfigBackendUnavailable("probe outage")
+
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", outage)
+    manager = served["class"]()
+    manager.invoke_hook("pre_llm_call", session_id="s", platform="cron")  # must not raise

@@ -28,9 +28,9 @@ SKIPPED_SESSION_PREFIXES = ("cron_", "kanban_")
 # Hermes 0.22+ names cron and kanban sessions "local-<hash>" and sets their platform to
 # "cron"/"kanban", so the id-prefix check alone no longer catches them.
 AUTOMATION_PLATFORMS = frozenset({"cron", "kanban"})
-# Replies and progress on an automation session are cron delivery's business; a failed run
-# is nobody else's, so turn_error passes the gate.
-KINDS_ALLOWED_ON_AUTOMATION = frozenset({"turn_error"})
+# Each automation platform has a notify_<platform> setting: off, errors (only turn_error, the
+# default, because nothing else surfaces a broken run on the phone) or all.
+AUTOMATION_MODES = ("off", "errors", "all")
 
 
 def coarse_source(platform: str | None) -> str:
@@ -43,15 +43,16 @@ def coarse_source(platform: str | None) -> str:
     return "other"
 
 
-def should_notify(session_id: str | None, platform: str | None, kind: str | None = None) -> bool:
+def should_notify(session_id: str | None, platform: str | None, kind: str | None = None,
+                  mode: str = "errors") -> bool:
     """Fail closed: a session whose platform is unknown could be a chat platform that already
     notified the user, so it gets nothing until a turn hook names its platform. ``kind`` is the
-    banner kind; on automation platforms only ``turn_error`` passes (progress calls omit it)."""
+    banner kind (progress calls omit it); ``mode`` is the automation platform's setting."""
     if not session_id:
         return False
     name = (platform or "").strip().lower()
     if name in AUTOMATION_PLATFORMS:
-        return kind in KINDS_ALLOWED_ON_AUTOMATION
+        return mode == "all" or (mode == "errors" and kind == "turn_error")
     if session_id.startswith(SKIPPED_SESSION_PREFIXES):
         return False
     return bool(name) and name not in NATIVE_NOTIFY_PLATFORMS

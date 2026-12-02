@@ -196,6 +196,15 @@ def test_a_dashboard_whose_python_is_gone_is_refused_before_anything_stops(monke
     assert timers == [] and calls == []
 
 
+def test_the_settings_offer_every_automation_mode():
+    # PyYAML is YAML 1.1: an unquoted `off` in plugin.yaml would parse as False and leave Off unselectable.
+    import yaml
+    from hermex_push.sources import AUTOMATION_MODES
+    manifest = yaml.safe_load((Path(__file__).resolve().parents[1] / "plugin.yaml").read_text())
+    for key in ("notify_cron", "notify_kanban"):
+        assert tuple(manifest["config_schema"][key]["choices"]) == AUTOMATION_MODES
+
+
 def test_restart_needs_the_dashboard_sign_in(monkeypatch):
     """Against the real dashboard, when hermes-agent is importable: its auth middleware answers
     401 before the route runs, on a loopback bind and behind the password gate alike."""

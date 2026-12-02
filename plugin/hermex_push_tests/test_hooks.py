@@ -374,3 +374,54 @@ def test_a_status_change_probes_and_a_watched_answer_restores_the_cadence(keys, 
     push.pre_tool_call(tool_name="search", session_id="s")  # five seconds after the last send
     progress = [(e["sent_at"] - 1000, e["status"]) for _, e in sender.events if e["kind"] == "progress"]
     assert progress == [(0, "running"), (30, "running"), (41, "waiting"), (42, "running"), (47, "running")]
+
+
+def automation_push(keys, sender, **modes):
+    return HermexPush(profile="work", sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://relay.test/",
+                      now=lambda: 1000.0, schedule=lambda delay, fn: None, bot_name=lambda: "Inbox Triage",
+                      notify_mode=lambda platform: modes.get(platform, "errors"))
+
+
+def test_notify_cron_all_pushes_replies_and_progress(keys, sender):
+    run_turn(automation_push(keys, sender, cron="all"), session_id="local-1", platform="cron")
+    assert [e["kind"] for e in notifications(sender)] == ["reply"]
+    assert any(e["kind"] == "progress" for _, e in sender.events)
+
+
+def test_notify_cron_off_drops_failures_too(keys, sender):
+    push = automation_push(keys, sender, cron="off")
+    push.pre_llm_call(session_id="local-1", platform="cron")
+    push.on_session_end(session_id="local-1", failed=True, turn_id="t", platform="cron")
+    assert sender.events == []
+
+
+def test_kanban_and_cron_settings_are_independent(keys, sender):
+    push = automation_push(keys, sender, cron="off", kanban="all")
+    run_turn(push, session_id="local-cron", platform="cron")
+    run_turn(push, session_id="local-card", platform="kanban")
+    assert [e["kind"] for e in notifications(sender)] == ["reply"]
+
+
+def test_a_tasks_subagent_follows_the_tasks_setting(keys, sender):
+    push = automation_push(keys, sender, cron="off")
+    push.pre_llm_call(session_id="local-1", platform="cron")
+    push.subagent_start(child_session_id="child", parent_session_id="local-1")
+    run_turn(push, session_id="child", platform="subagent")
+    assert sender.events == []
+
+
+def test_notify_cron_all_still_drops_a_reply_cron_would_not_deliver(keys, sender):
+    run_turn(automation_push(keys, sender, cron="all"), session_id="local-1", platform="cron",
+             reply="Nothing changed.\n[SILENT]")
+    assert notifications(sender) == []
+
+
+@pytest.mark.parametrize("stored, mode", [({"notify_cron": False}, "off"), ({"notify_cron": "ALL"}, "all"),
+                                          ({"notify_cron": "loud"}, "errors"), ({}, "errors")])
+def test_automation_mode_reads_the_profile_setting(monkeypatch, stored, mode):
+    from hermex_push.hooks import automation_mode
+    config = types.ModuleType("hermes_cli.config")
+    config.load_config_readonly = lambda: {"plugins": {"entries": {"hermex-push": {"settings": stored}}}}
+    monkeypatch.setitem(sys.modules, "hermes_cli", types.ModuleType("hermes_cli"))
+    monkeypatch.setitem(sys.modules, "hermes_cli.config", config)
+    assert automation_mode("cron") == mode
