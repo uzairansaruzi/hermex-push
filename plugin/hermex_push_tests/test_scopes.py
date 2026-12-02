@@ -120,7 +120,7 @@ def test_a_task_delegating_to_another_profile_keeps_its_setting(keys, sender):
     def make_push(profile):
         return HermexPush(profile=profile, sender=sender, keys_loader=lambda: keys,
                           relay_url=lambda: "https://relay.test/", schedule=lambda delay, fn: None,
-                          notify_mode=lambda platform: "off")
+                          notify_mode=lambda platform: "off" if profile == "ops" else "all")
 
     manager_class = type("PluginManager", (DispatchMixin,), {"__init__": manager_init})
     undo = serve_every_profile(manager_class, lambda: state["profile"], make_push)
