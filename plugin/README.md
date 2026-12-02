@@ -203,7 +203,7 @@ Cron `deliver: hermex` and the `input`, `delivery` and `system` kinds are V1.1
 
 Scheduled jobs (platform `cron`) and kanban workers (platform `kanban`) each have a setting:
 `notify_cron` and `notify_kanban`. Change them in Hermex under Settings → Plugins → Hermex Push,
-in Desktop Settings → Plugins, or in the Profile's `config.yaml`:
+in Desktop Settings → Plugins, or in the `config.yaml` of the Profile it is installed in:
 
 ```yaml
 plugins:
@@ -221,7 +221,8 @@ plugins:
 | `all` | ✓ | ✓ | ✓ |
 
 A subagent started by a job follows that job's setting. A reply the agent marks `[SILENT]` never
-pushes. Each Profile has its own settings, read at the start and end of every turn. Quote `"off"`
+pushes. The settings live in the Profile hermex-push is installed in and cover every Profile it
+serves; they are read at the start and end of every turn. Quote `"off"`
 when editing YAML by hand; an unrecognized value means `errors`.
 
 ## Development

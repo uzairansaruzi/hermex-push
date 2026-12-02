@@ -135,7 +135,7 @@ def test_a_task_delegating_to_another_profile_keeps_its_setting(keys, sender):
         undo()
 
 
-def test_each_profile_reads_its_own_notify_cron(hermes_home, keys, sender, monkeypatch):
+def test_every_profile_follows_the_installed_profiles_setting(hermes_home, keys, sender, monkeypatch):
     pytest.importorskip("hermes_cli.plugins_state")
     import yaml
     homes = {}
@@ -154,13 +154,12 @@ def test_each_profile_reads_its_own_notify_cron(hermes_home, keys, sender, monke
                            assistant_response="A report.")
         push.on_session_end(session_id=session_id, platform="cron", completed=True, turn_id="t1")
 
-    monkeypatch.setenv("HERMES_HOME", str(homes["alpha"]))
-    cron_turn("local-aaa")
-    assert [e["kind"] for _, e in sender.events if e["kind"] != "progress"] == ["reply"]
-    sender.events.clear()
+    monkeypatch.setattr("hermex_push.hooks.INSTALL_HOME", homes["alpha"])
+    frozen = {"plugins": {"entries": {"hermex-push": {"settings": {"notify_cron": "off"}}}}}
+    monkeypatch.setattr("hermes_cli.config._worker_config_snapshot", lambda: frozen)
     monkeypatch.setenv("HERMES_HOME", str(homes["beta"]))
     cron_turn("local-bbb")
-    assert sender.events == []
+    assert [e["kind"] for _, e in sender.events if e["kind"] != "progress"] == ["reply"]
 
 
 def test_a_config_outage_never_breaks_a_served_hook(served, monkeypatch):
