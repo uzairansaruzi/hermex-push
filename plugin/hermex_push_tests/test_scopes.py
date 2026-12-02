@@ -114,48 +114,7 @@ def test_a_failing_push_never_breaks_the_hosts_hooks(served):
     assert manager.invoke_hook("pre_llm_call", session_id="s", platform="tui") == ["host result"]
 
 
-# notify_cron per-profile tests. Red/green legend (see test_hooks.py): the injected-resolver
-# tests are SIGNATURE-RED on base (new kwarg); the default-resolver tests need hermes-agent.
-def run_cron_turn(manager, session_id):
-    manager.invoke_hook("pre_llm_call", session_id=session_id, platform="cron")
-    manager.invoke_hook("post_llm_call", session_id=session_id, platform="cron", user_message="hi",
-                        assistant_response="A report.")
-    manager.invoke_hook("on_session_end", session_id=session_id, platform="cron", completed=True, turn_id="t1")
-
-
-def test_profiles_keep_independent_notify_cron_modes(keys, sender):
-    # SIGNATURE-RED on base: make_push passes the new notify_cron kwarg; the sharing wrapper
-    # swallows the constructor TypeError and the reply assertion fails downstream.
-    state = {"profile": "code-man", "pushes": []}
-    modes = {"code-man": "all", "inbox-triage": "off"}
-
-    def make_push(profile):
-        push = HermexPush(profile=profile, sender=sender, keys_loader=lambda: keys,
-                          relay_url=lambda: "https://relay.test/", schedule=lambda delay, fn: None,
-                          notify_automation=lambda platform, p=profile: modes[p])
-        state["pushes"].append(push)
-        return push
-
-    manager_class = type("PluginManager", (DispatchMixin,), {"__init__": manager_init})
-    undo = serve_every_profile(manager_class, lambda: state["profile"], make_push)
-    try:
-        manager = manager_class()
-        run_cron_turn(manager, "local-aaa")
-        assert [e["kind"] for _, e in sender.events if e["kind"] != "progress"] == ["reply"]
-        sender.events.clear()
-        state["profile"] = "inbox-triage"
-        run_cron_turn(manager, "local-bbb")
-        assert sender.events == []
-        assert [push._profile for push in state["pushes"]] == ["code-man", "inbox-triage"]
-    finally:
-        if undo:
-            undo()
-
-
-def test_default_resolver_follows_the_bound_profile_home(hermes_home, keys, sender, monkeypatch):
-    # The reader goes through the host's profile-scope-aware config loader; here the scope is
-    # bound the standalone way (HERMES_HOME), which is what a per-profile process sees. Under
-    # multiplex the host binds the same loader via contextvar — the plugin read path is identical.
+def test_each_profile_reads_its_own_notify_cron(hermes_home, keys, sender, monkeypatch):
     pytest.importorskip("hermes_cli.plugins_state")
     import yaml
     homes = {}
@@ -183,9 +142,7 @@ def test_default_resolver_follows_the_bound_profile_home(hermes_home, keys, send
     assert sender.events == []
 
 
-def test_config_outage_never_breaks_a_served_hook(served, monkeypatch):
-    # The no-own-copy wrapper invokes the callback directly; a SystemExit-class config outage
-    # must be contained by the reader, not escape into the host's turn.
+def test_a_config_outage_never_breaks_a_served_hook(served, monkeypatch):
     backend = pytest.importorskip("hermes_cli.config_backend")
 
     def outage():

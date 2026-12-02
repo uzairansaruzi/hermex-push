@@ -4,12 +4,10 @@
 Desktop backend, whose sessions carry the source the creating client declared: ``ios`` for
 sessions phone clients created (observed on the owner's host for a Hermex Bot turn), ``desktop``
 or ``tui`` for its own surfaces; hermes-webui constructs its agents with ``platform="webui"``.
-Group rooms (``bot_room``) and other clients stay ``other``. Chat platforms that already notify
-natively are skipped, as are cron and kanban sessions, which never have a human waiting on a
-phone — except a failed automation turn: ``turn_error`` is the one banner an automation still
-deserves by default, because nothing else surfaces a broken run on the phone. The profile's
-``notify_cron``/``notify_kanban`` settings (each off | errors | all) govern that default per
-platform; see ``automation_allows``.
+Group rooms (``bot_room``) and other clients stay ``other``. Chat platforms that already notify natively are skipped, as
+are cron and kanban sessions, which never have a human waiting on a phone — except a failed
+automation turn: ``turn_error`` is the one banner an automation still deserves, because nothing
+else surfaces a broken run on the phone.
 """
 
 from __future__ import annotations
@@ -30,6 +28,9 @@ SKIPPED_SESSION_PREFIXES = ("cron_", "kanban_")
 # Hermes 0.22+ names cron and kanban sessions "local-<hash>" and sets their platform to
 # "cron"/"kanban", so the id-prefix check alone no longer catches them.
 AUTOMATION_PLATFORMS = frozenset({"cron", "kanban"})
+# Each automation platform has a notify_<platform> setting: off, errors (only turn_error, the
+# default, because nothing else surfaces a broken run on the phone) or all.
+AUTOMATION_MODES = ("off", "errors", "all")
 
 
 def coarse_source(platform: str | None) -> str:
@@ -42,31 +43,16 @@ def coarse_source(platform: str | None) -> str:
     return "other"
 
 
-def automation_allows(mode: str, kind: str | None) -> bool:
-    """One resolved automation mode's verdict for an automation turn. ``errors`` (the
-    documented default, what 0.7.3 shipped) keeps the failure banner; ``all`` opens replies and
-    progress too; ``off`` silences everything. Any unknown value fails closed."""
-    if mode == "all":
-        return True
-    if mode == "errors":
-        return kind == "turn_error"
-    return False
-
-
 def should_notify(session_id: str | None, platform: str | None, kind: str | None = None,
-                  notify_automation: str = "errors") -> bool:
+                  mode: str = "errors") -> bool:
     """Fail closed: a session whose platform is unknown could be a chat platform that already
     notified the user, so it gets nothing until a turn hook names its platform. ``kind`` is the
-    banner kind (progress calls omit it). ``notify_automation`` is the profile's resolved
-    per-platform mode (``notify_cron`` for cron, ``notify_kanban`` for kanban) and governs only
-    the automation-platform branch; legacy ``cron_``/
-    ``kanban_`` id prefixes stay skipped in every mode, preserving 0.7.3's invariant (pre-0.22
-    hosts need an upgrade for the knob to act)."""
+    banner kind (progress calls omit it); ``mode`` is the automation platform's setting."""
     if not session_id:
         return False
     name = (platform or "").strip().lower()
     if name in AUTOMATION_PLATFORMS:
-        return automation_allows(notify_automation, kind)
+        return mode == "all" or (mode == "errors" and kind == "turn_error")
     if session_id.startswith(SKIPPED_SESSION_PREFIXES):
         return False
     return bool(name) and name not in NATIVE_NOTIFY_PLATFORMS

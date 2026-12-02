@@ -25,9 +25,9 @@ config_schema:
     type: str
     choices: ["off", "errors", "all"]
     default: "errors"
-    label: "Cron notifications"
+    label: "Scheduled task notifications"
     description: >
-      Push banners for scheduled cron turns. off: nothing, not even failures.
+      Push banners for scheduled task (cron) turns. off: nothing, not even failures.
       errors: failed turns only (the default). all: every non-silent reply,
       failures, and Live Activity progress. [SILENT] replies never push.
   notify_kanban:

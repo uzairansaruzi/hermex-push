@@ -201,57 +201,29 @@ Cron `deliver: hermex` and the `input`, `delivery` and `system` kinds are V1.1
 
 ## Cron and kanban notifications
 
-Automation turns (platform `cron` or `kanban`, Hermes 0.22+) push nothing by default except a
-failed turn's `turn_error` banner — the behavior 0.7.3 shipped. Two independent settings widen
-or narrow that, one per automation platform: `notify_cron` for scheduled jobs and `notify_kanban`
-for kanban worker turns. Set them in Desktop Settings → Plugins → Hermex, via
-`hermes plugins config hermex-push`, or in the profile's `config.yaml`:
+Scheduled jobs (platform `cron`) and kanban workers (platform `kanban`) each have a setting:
+`notify_cron` and `notify_kanban`. Change them in Hermex under Settings → Plugins → Hermex Push,
+in Desktop Settings → Plugins, with `hermes plugins config hermex-push`, or in the Profile's
+`config.yaml`:
 
 ```yaml
 plugins:
   entries:
     hermex-push:
       settings:
-        notify_cron: "off"     # scheduled jobs: quiet
-        notify_kanban: "all"   # worker completions: pushed
+        notify_cron: "off"
+        notify_kanban: "all"
 ```
 
-Each knob takes the same three modes and defaults to `errors`, so an upgrade changes nothing
-until you opt in. The mode table applies to each platform independently:
-
-| mode (per knob) | reply | `turn_error` | Live Activity progress |
+| Setting | Replies | Failures | Live Activity |
 |---|---|---|---|
 | `off` | – | – | – |
 | `errors` (default) | – | ✓ | – |
 | `all` | ✓ | ✓ | ✓ |
 
-- The knobs are independent: enabling one never enables the other. `notify_cron: "all"` with
-  `notify_kanban` unset pushes cron replies but leaves kanban at failures-only, and vice versa.
-  To silence everything, set both to `off`.
-- `off` is stricter than 0.7.3's "off, with failure passthrough": it silences failure banners
-  too, for hosts that surface automation failures elsewhere.
-- A reply the agent marked `[SILENT]` never pushes, in every mode. Progress is not
-  silence-gated: under `all`, even a silent turn emits its running→done Live Activity updates.
-- Each setting is per-profile and applies at the next turn; it is pinned for the turn in
-  progress. When hand-editing `config.yaml`, prefer quotes — `notify_cron: "off"`. The host
-  parses YAML 1.1, where unquoted `off`/`no` are booleans; the reader maps that boolean to
-  `off`, but `true`/`yes` are invalid and fall back to `errors`.
-  `clarify`/`approval` banners pass under `all` for completeness — automation runs
-  unattended, so those paths rarely fire.
-- Delegated children inherit the gate of their parent's platform: a cron session's child reads
-  `notify_cron`, a kanban worker's child reads `notify_kanban`. Inheritance applies only when
-  that knob is explicitly set; unset keeps the 0.7.3 behavior where subagent turns push. It
-  needs the parent tracked when the child starts, and the child's own record to survive its
-  turn; both sit in the same bounded map (4096 sessions). A child whose parent is missing at
-  spawn time has unknown lineage: it reads both knobs and fails closed to `off` if either is
-  explicitly `off`; otherwise it keeps today's push. A child whose whole record is evicted
-  mid-turn loses its lineage and gates on its own platform, like reply capture.
-- Legacy `cron_`/`kanban_` session ids (pre-0.22 hosts) stay skipped in every mode; upgrade the
-  host for the settings to act. Kanban dispatcher workers run in their own process: the plugin
-  must be installed in the assignee profile for their turns to push.
-- Banners cover in-turn events only. `no_agent` script jobs, preflight/credential failures and
-  interrupted turns stay with cron's own delivery; a job's `deliver` target does not affect
-  banners.
+A subagent started by a job follows that job's setting. A reply the agent marks `[SILENT]` never
+pushes. Each Profile has its own settings, read at the start and end of every turn. Quote `"off"`
+when editing YAML by hand; an unrecognized value means `errors`.
 
 ## Development
 

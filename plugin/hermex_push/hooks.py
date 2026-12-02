@@ -7,10 +7,7 @@ or ``turn_error`` (or nothing, for an interrupted turn or a reply the agent mark
 ``pre_approval_request`` observer, questions from ``pre_tool_call`` on the ``clarify`` tool.
 Every callback swallows its own errors: a push must never break a turn. A session whose
 platform was never seen gets nothing (fail closed), so an evicted chat-platform session can
-never be pushed to the phone by mistake. The profile's ``notify_cron`` and ``notify_kanban``
-settings (each off | errors | all, default errors) govern automation banners per platform; each
-is resolved on the scoped hook thread at ``pre_llm_call`` and pinned for the turn, so the
-unscoped flush timer never reads config.
+never be pushed to the phone by mistake.
 """
 
 from __future__ import annotations
@@ -29,7 +26,7 @@ from .privacy import keyed_id
 from .progress import ProgressCoalescer, ProgressSnapshot
 from .relay import RelaySender, ResultFn, allowed_relay_url, notify_url
 from .silence import is_intentional_silence_response, strip_trailing_silence_marker
-from .sources import AUTOMATION_PLATFORMS, coarse_source, should_notify
+from .sources import AUTOMATION_MODES, AUTOMATION_PLATFORMS, coarse_source, should_notify
 
 logger = logging.getLogger("hermex_push")
 
@@ -79,76 +76,20 @@ def relay_url_from_env() -> str:
     return value
 
 
-NOTIFY_CRON_MODES = frozenset({"off", "errors", "all"})
-# Per-platform knobs under the automation umbrella: a cron session reads notify_cron, a
-# kanban session reads notify_kanban. Each defaults to errors (today's gate) independently.
-NOTIFY_KEYS = {"cron": "notify_cron", "kanban": "notify_kanban"}
-# One warning per distinct (key, invalid value), not per turn: the reader re-runs every pre_llm_call.
-_WARNED_NOTIFY_CRON_VALUES: set[str] = set()
-
-
-def notify_mode_from_config(platform: str) -> Optional[str]:
-    """The profile's ``plugins.entries.hermex-push.settings.notify_<platform>``, or None when unset.
-
-    Reads through the host's profile-scope-aware, file-signature-cached config reader (the same
-    path ``ctx.get_config`` uses), so a scoped hook thread gets its own profile's value and an
-    edit applies at the next turn. None means "unset": the caller uses the documented default
-    AND skips the migration-guarded subagent inheritance. Any stored value — including an
-    invalid one, which normalizes to ``errors`` with one warning per distinct raw value —
-    counts as explicitly set for that guard: the user touched the knob. A present-but-null
-    settings key is unset, with no legacy fallback, exactly as ``ctx.get_config`` treats it.
-    Outside hermes-agent, or on any read/normalize failure, the knob is unset: the documented
-    default applies and the hook never raises. A host config outage (``ConfigBackendUnavailable``,
-    a ``SystemExit`` subclass) fails closed to ``off`` — never the default, which could emit a
-    failure banner the unavailable config actually opted out of. A platform outside the
-    automation umbrella has no knob and reads as unset."""
-    key = NOTIFY_KEYS.get((platform or "").strip().lower())
-    if key is None:
-        return None
+def automation_mode(platform: str) -> str:
+    """The Profile's ``notify_cron`` or ``notify_kanban`` setting. Hook threads run under the
+    session's Profile scope, so this reads that Profile's config.yaml; anything unreadable or
+    unrecognized is ``errors``, the default."""
     try:
         from hermes_cli.config import load_config_readonly
-        config = load_config_readonly() or {}
-        # Walk plugins.entries.<id> directly (the docs' plugin-author path) instead of the
-        # private _plugin_settings_entry helper, so an upstream internal move cannot silently
-        # revert an explicit off to failure banners.
-        entries = config.get("plugins", {}).get("entries", {})
-        entry = entries.get(PLUGIN_NAME) if isinstance(entries, dict) else None
-        entry = entry if isinstance(entry, dict) else {}
-        settings = entry.get("settings")
-        if isinstance(settings, dict) and key in settings:
-            raw = settings[key]
-            if raw is None:
-                return None
-        else:
-            legacy = entry.get("config")  # the legacy subtree ctx.get_config falls back to
-            raw = legacy.get(key) if isinstance(legacy, dict) else None
-        if raw is None:
-            return None
-        if raw is False:
-            # YAML 1.1 parses unquoted off/no as False; the host coerces this spelling
-            # elsewhere (approval_context, cli_init_mixin), so honor the user's intent.
-            return "off"
-        mode = str(raw).strip().lower()
-        if mode in NOTIFY_CRON_MODES:
-            return mode
-        token = key + ":" + str(raw)  # hashable even when the stored value is a list/dict
-        if token not in _WARNED_NOTIFY_CRON_VALUES:
-            _WARNED_NOTIFY_CRON_VALUES.add(token)
-            logger.warning("hermex-push: %s=%r is not off|errors|all; using errors", key, raw)
+        entry = load_config_readonly().get("plugins", {}).get("entries", {}).get(PLUGIN_NAME) or {}
+        raw = (entry.get("settings") or {}).get(f"notify_{platform}")
+    except (Exception, SystemExit):  # the host's ConfigBackendUnavailable is a SystemExit
         return "errors"
-    except SystemExit:
-        # ConfigBackendUnavailable is a SystemExit subclass by host design, so `except Exception`
-        # would let a config outage escape the hook and break the turn. Contain it and fail
-        # closed to off: the unavailable config might say off.
-        logger.debug("hermex-push: config backend unavailable; %s fails closed to off", key)
+    if raw is False:  # YAML 1.1 reads an unquoted off as false
         return "off"
-    except Exception:
-        return None
-
-
-def notify_cron_from_config() -> Optional[str]:
-    """Back-compat: the cron knob. The umbrella reader is ``notify_mode_from_config(platform)``."""
-    return notify_mode_from_config("cron")
+    mode = str(raw).strip().lower()
+    return mode if mode in AUTOMATION_MODES else "errors"
 
 
 def bot_name_for(profile: str) -> str:
@@ -177,16 +118,6 @@ class _Recent(OrderedDict):
             self.popitem(last=False)
 
 
-def _blank_session() -> dict[str, Any]:
-    """One session's gate state. Platform, mode pin and inherited automation live in ONE
-    record so they evict together: an evicted automation session then has no platform and the
-    gate's existing fail-closed branch applies, instead of a remembered platform meeting a
-    fallen-back mode pin (which would leak a failure banner under an explicit ``off``)."""
-    return {"platform": "", "mode": "errors", "explicit": False, "inherited": "", "subagent": False,
-            "pinned": False, "parent": "", "gen": 0, "epoch": 0, "lineage_seen": False,
-            "turn": 0, "pin_turn": -1}
-
-
 def clarify_question(args: Optional[dict[str, Any]]) -> str:
     """The first question of a ``clarify`` call, canonical ``questions: [{question}]`` shape
     first, legacy top-level ``question`` second; a batch notes how many more there are."""
@@ -212,24 +143,24 @@ class HermexPush:
         relay_url: Callable[[], str] = relay_url_from_env, now: Callable[[], float] = time.time,
         schedule: Optional[Callable[[float, Callable[[], None]], Any]] = None,
         bot_name: Optional[Callable[[], str]] = None,
-        notify_automation: Optional[Callable[[str], Optional[str]]] = None,
+        notify_mode: Callable[[str], str] = automation_mode,
     ) -> None:
         self._profile = "" if profile == "default" else profile
         self._bot_name = bot_name or (lambda: bot_name_for(self._profile))
+        self._notify_mode = notify_mode
         self._sender = sender or RelaySender()
         self._keys_loader = keys_loader
         self._relay_url = relay_url
         self._relay_url_cache: tuple[float, str] = (float("-inf"), "")
-        self._notify_automation = notify_automation or notify_mode_from_config
         self._now = now
         self._schedule = schedule or self._timer
         self._lock = threading.RLock()
         self._keys: Optional[Keys] = None
-        self._sessions = _Recent()  # session_id -> _blank_session record; gate state evicts as one
+        self._platform_by_session = _Recent()
         self._reply_by_session = _Recent()
-        # Instance-wide, never evicted: a per-record counter would reset on eviction and let a
-        # stale worker reclaim the same generation (ABA). Tokens must be unique for the process.
-        self._gen_counter = 0
+        self._subagent_sessions = _Recent()
+        # session_id -> (automation platform, mode); a Task's subagents inherit their parent's.
+        self._automation = _Recent()
         self._progress = ProgressCoalescer()
         self._flush_at: Optional[float] = None  # when the armed flush fires; None when unarmed
         self._flush_timer: Optional[threading.Timer] = None
@@ -283,112 +214,33 @@ class HermexPush:
         return self._sender.enqueue(notify_url(url, keys.install_key), event, on_result)
 
     def _session(self, session_id: str) -> tuple[str, str, bool]:
-        record = self._sessions.get(session_id)
-        platform = record["platform"] if record else ""
-        return platform, coarse_source(platform), bool(record and record["subagent"])
+        platform = self._platform_by_session.get(session_id, "")
+        return platform, coarse_source(platform), session_id in self._subagent_sessions
 
-    def _mode_for(self, session_id: str) -> str:
-        """The turn's pinned mode. A session with no record — evicted, or one whose
-        ``pre_llm_call`` never fired — gets today's default without resolving anything: config
-        reads happen only on scoped hook threads, never on the unscoped flush timer. At seal
-        time an unpinned record is re-resolved on the scoped thread before any banner goes out."""
-        record = self._sessions.get(session_id)
-        return record["mode"] if record else "errors"
+    def _gate(self, session_id: str, platform: str, kind: Optional[str]) -> bool:
+        automation = self._automation.get(session_id)
+        if automation is None:
+            return should_notify(session_id, platform, kind)
+        return should_notify(session_id, automation[0], kind, automation[1])
 
-    def _resolve_mode(self, session_id: str, platform: str, record: Optional[dict]) -> Optional[str]:
-        """Resolve the automation knob for this session's EFFECTIVE platform: a cron session
-        reads ``notify_cron``, a kanban session ``notify_kanban``. The resolver is called for every
-        session (the real reader short-circuits non-automation platforms to unset, so an interactive
-        turn does no config IO); a delegated child whose lineage is still unknown reads both knobs
-        and fails closed to the most restrictive explicit choice, so an evicted automation parent
-        cannot leak a banner under off. Runs on a scoped hook thread, outside the lock."""
-        gate = self._gate_platform(session_id, platform)
-        if (record is not None and record["subagent"] and record["parent"]
-                and not record["lineage_seen"]):
-            # Unknown lineage (parent evicted/untracked): re-combine BOTH knobs every resolve.
-            # A fail-closed marker (inherited="cron") only picks the gate platform; it must not
-            # make us re-read cron's knob alone, which could be "all" while kanban's "off" was
-            # what silenced the orphan. Real inherited children have lineage_seen=True and read
-            # their own platform's knob below.
-            return self._resolve_orphan()
-        return self._notify_automation(gate)
+    def _refresh_automation(self, session_id: str, platform: str) -> None:
+        """Re-read a cron or kanban session's setting at each turn boundary, on the hook thread;
+        the progress flush timer runs outside any Profile scope and only reads the result."""
+        name = (platform or "").strip().lower()
+        with self._lock:
+            known = self._automation.get(session_id)
+        automation = name if name in AUTOMATION_PLATFORMS else (known[0] if known else "")
+        if not automation:
+            return
+        mode = self._notify_mode(automation)
+        with self._lock:
+            self._automation.remember(session_id, (automation, mode))
 
-    def _resolve_orphan(self) -> Optional[str]:
-        """Unknown-lineage child: combine both knobs, most restrictive wins (off > errors > all).
-        None only when BOTH are unset, preserving 0.7.3's failure-passthrough default; any explicit
-        setting marks the child explicit so the fail-closed orphan guard can engage. An orphan of an
-        ``all`` parent reads errors when the other platform is more restrictive — a bounded-memory
-        boundary that errs toward silence, never toward a leak."""
-        modes = [self._notify_automation(p) for p in ("cron", "kanban")]
-        if all(m is None for m in modes):
-            return None
-        normalized = [m if m in NOTIFY_CRON_MODES else "errors" for m in modes]
-        for restrictive in ("off", "errors"):
-            if restrictive in normalized:
-                return restrictive
-        return "all"
-
-    def _gate_platform(self, session_id: str, platform: str) -> str:
-        """A delegated child of an automation session gates as automation when the profile set
-        that platform's knob (``notify_cron``/``notify_kanban``) explicitly (``subagent_start``
-        records the inheritance); otherwise the session's own platform decides. Lineage is
-        re-derived lazily so a parent that was
-        evicted at spawn time but tracked again later still gates the child."""
-        record = self._sessions.get(session_id)
-        if record is None:
-            return platform
-        is_child = record["subagent"] and record["parent"]
-        parent = self._sessions.get(record["parent"]) if is_child else None
-        # A reappeared CONFIRMED parent overrides any fail-closed marker: confirm the REAL
-        # platform's lineage so a kanban child is not stranded under a cron=off marker. An
-        # unconfirmed orphan parent carries only a synthetic marker, so it must not re-confirm
-        # a grandchild (which would read one knob and bypass the combine that silenced it).
-        if parent is not None and parent["explicit"] \
-                and (not parent["subagent"] or parent["lineage_seen"]):
-            name = (parent["inherited"] or parent["platform"]).strip().lower()
-            if name in AUTOMATION_PLATFORMS:
-                record["inherited"] = name
-                record["lineage_seen"] = True
-                return name
-        if record["inherited"]:
-            return record["inherited"]  # confirmed inheritance, or a fail-closed orphan marker
-        if is_child and parent is None and record["explicit"] and record["mode"] == "off" \
-                and not record["lineage_seen"]:
-            record["inherited"] = "cron"  # lineage never observed; fail closed under explicit off
-            return "cron"
-        return platform
-
-    def _seal_gate(self, session_id: str, platform: str, seal_mode: tuple[str, bool]) -> str:
-        """The ending turn's OWN gate-platform decision, computed under the lock from its own
-        resolved mode — a newer claim's pin must not change this seal's orphan verdict."""
-        record = self._sessions.get(session_id)
-        if record is None:
-            return platform
-        is_child = record["subagent"] and record["parent"]
-        parent = self._sessions.get(record["parent"]) if is_child else None
-        if parent is not None and parent["explicit"] \
-                and (not parent["subagent"] or parent["lineage_seen"]):
-            name = (parent["inherited"] or parent["platform"]).strip().lower()
-            if name in AUTOMATION_PLATFORMS:
-                return name  # reappeared confirmed parent overrides a fail-closed marker
-        if record["inherited"]:
-            return record["inherited"]
-        if is_child and parent is None and seal_mode[1] and seal_mode[0] == "off" \
-                and not record["lineage_seen"]:
-            return "cron"  # lineage never observed; the ending turn resolved explicit off
-        return platform
-
-    def _notify(self, kind: str, session_id: str, event_ref: str,
-                _mode_override: Optional[tuple[str, bool]] = None,
-                _gate_override: Optional[str] = None, **content: Any) -> None:
+    def _notify(self, kind: str, session_id: str, event_ref: str, **content: Any) -> None:
         """Seal one banner. ``content`` is the ``preview`` fields besides the title, which is
-        the bot's name and the kind's label; the name is only read when a banner goes out.
-        ``_mode_override``/``_gate_override`` carry the ending turn's own resolved mode and gate
-        decision when its pin was evicted and a newer claim may have moved the shared record."""
+        the bot's name and the kind's label; the name is only read when a banner goes out."""
         platform, source, is_subagent = self._session(session_id)
-        mode = (_mode_override[0] if _mode_override else None) or self._mode_for(session_id)
-        gate = _gate_override if _gate_override is not None else self._gate_platform(session_id, platform)
-        if not should_notify(session_id, gate, kind, mode):
+        if not self._gate(session_id, platform, kind):
             return
         keys = self._keys_or_none()
         if keys is None:
@@ -404,17 +256,12 @@ class HermexPush:
 
     # -- progress -------------------------------------------------------------------------
 
-    def _emit_progress(self, snapshot: Optional[ProgressSnapshot],
-                       _mode_override: Optional[tuple[str, bool]] = None,
-                       _gate_override: Optional[str] = None) -> None:
+    def _emit_progress(self, snapshot: Optional[ProgressSnapshot]) -> None:
         if snapshot is None:
             self._arm_flush()
             return
         platform, source, is_subagent = self._session(snapshot.session_id)
-        mode = (_mode_override[0] if _mode_override else None) or self._mode_for(snapshot.session_id)
-        gate = (_gate_override if _gate_override is not None
-                else self._gate_platform(snapshot.session_id, platform))
-        if not should_notify(snapshot.session_id, gate, None, mode):
+        if not self._gate(snapshot.session_id, platform, None):
             return
         keys = self._keys_or_none()
         if keys is None:
@@ -474,72 +321,23 @@ class HermexPush:
     # -- hook callbacks (kwargs only; unknown kwargs ignored) ------------------------------
 
     def _remember_platform(self, session_id: str, platform: str) -> bool:
-        """Record a session's platform; True the first time a platform is seen for the session."""
-        record = self._sessions.get(session_id)
-        first_sight = record is None or not record["platform"]
-        if record is None:
-            record = _blank_session()
+        """Record a session's platform; True the first time the session is seen."""
+        first_sight = session_id not in self._platform_by_session
         if platform:
-            record["platform"] = platform
-        self._sessions.remember(session_id, record)
+            self._platform_by_session.remember(session_id, platform)
         return first_sight and bool(platform)
 
     def pre_llm_call(self, *, session_id: str = "", platform: str = "", **_: Any) -> None:
         try:
-            # Claim under the lock BEFORE the slow resolve: a unique generation token, the
-            # current epoch, the platform (so spawn-time inheritance sees it even if this
-            # worker is abandoned), and the reply pop at 0.7.3 timing. The host runs this hook
-            # in an abandonable timeout worker and suppresses it for 60s after a timeout, so a
-            # newer claim may never arrive: the commit must ALSO drop when the turn's own
-            # lifecycle (post_llm_call / on_session_end) has bumped the epoch.
+            self._refresh_automation(session_id, platform)
             with self._lock:
-                record = self._sessions.get(session_id)
-                if record is None:
-                    record = _blank_session()
-                self._gen_counter += 1
-                gen = self._gen_counter
-                record["gen"] = gen
-                epoch = record["epoch"]
-                first_sight = not record["platform"] and bool(platform)
-                if platform:
-                    record["platform"] = platform
-                # A new claim invalidates the previous turn's pin: if this resolve is abandoned,
-                # the record must read as unresolved so tool progress falls back to the default
-                # and the seal re-resolves the CURRENT config instead of trusting a stale mode.
-                record["pinned"] = False
-                record["mode"] = "errors"
-                record["explicit"] = False
-                self._sessions.remember(session_id, record)
+                first_sight = self._remember_platform(session_id, platform)
                 self._reply_by_session.pop(session_id, None)
-                # Progress state at claim time (0.7.3 timing): an abandoned resolve must not cost
-                # the turn its Live Activity. Interactive running goes out now; automation
-                # running is deferred to the commit, which knows the resolved mode. Gate on the
-                # EFFECTIVE platform (a cron child defers), and defer an orphan whose lineage was
-                # never observed so a config flip cannot leak its running under off.
                 snapshot = self._progress.turn_started(session_id, self._now())
-                gate = self._gate_platform(session_id, platform)
-                defer_orphan = (record["subagent"] and record["parent"] and not record["inherited"]
-                                and not record["lineage_seen"])
-                claim_emitted = not defer_orphan and should_notify(session_id, gate, None, "errors")
             if first_sight:  # ids and platform only, never content
                 logger.info("hermex-push: session %s platform=%r source=%s", session_id, platform,
                             coarse_source(platform))
-            if claim_emitted:
-                self._emit_progress(snapshot)
-            # Resolve on the calling (scoped hook) thread, outside the lock: the host's config
-            # reader is profile-scope-aware and file-signature-cached.
-            raw = self._resolve_mode(session_id, platform, record)
-            mode = raw if raw in NOTIFY_CRON_MODES else "errors"
-            with self._lock:
-                record = self._sessions.get(session_id)
-                if record is None or record["gen"] != gen or record["epoch"] != epoch:
-                    return  # stale worker: a newer turn claimed, or this turn already moved on
-                record["mode"], record["explicit"] = mode, raw is not None
-                record["pinned"] = True
-                record["pin_turn"] = record["turn"]  # this pin belongs to the current turn
-                self._sessions.remember(session_id, record)
-            if not claim_emitted:
-                self._emit_progress(snapshot)
+            self._emit_progress(snapshot)
         except Exception:
             logger.warning("hermex-push: pre_llm_call failed", exc_info=True)
 
@@ -548,9 +346,6 @@ class HermexPush:
         try:
             with self._lock:
                 self._remember_platform(session_id, platform)
-                record = self._sessions.get(session_id)
-                if record is not None:
-                    record["epoch"] += 1  # the turn moved on; any in-flight pre commit is stale
                 self._reply_by_session.remember(session_id, (user_message, assistant_response))
         except Exception:
             logger.warning("hermex-push: post_llm_call failed", exc_info=True)
@@ -559,59 +354,22 @@ class HermexPush:
                        failed: bool = False, turn_id: str = "", turn_exit_reason: str = "",
                        platform: str = "", **_: Any) -> None:
         try:
-            seal_mode: Optional[tuple[str, bool]] = None
-            seal_gate: Optional[str] = None
+            self._refresh_automation(session_id, platform)
             with self._lock:
                 self._remember_platform(session_id, platform)
-                record = self._sessions.get(session_id)
-                current_turn = record["turn"] if record is not None else 0
-                # A pin belongs to the turn that committed it. The host can skip pre_llm_call
-                # entirely (60s suppression after a timeout), so a stale pin from an earlier
-                # turn must not govern this seal: compare the pin's turn, not just `pinned`.
-                needs_pin = record is not None and record["pin_turn"] != current_turn
-                if record is not None:
-                    record["epoch"] += 1  # the turn moved on; any in-flight pre commit is stale
-                    if not needs_pin:
-                        # Snapshot the pinned mode AND gate decision under the same lock: a
-                        # newer claim must not flip this seal between the epoch bump and the IO.
-                        seal_mode = (record["mode"], record["explicit"])
-                        seal_gate = self._seal_gate(session_id, platform, seal_mode)
-                    record["turn"] += 1  # this seal consumes the turn; the next needs a fresh pin
                 captured = self._reply_by_session.pop(session_id, None)
                 snapshot = self._progress.turn_ended(session_id, self._now(), failed=bool(failed))
-            if needs_pin:
-                raw = self._resolve_mode(session_id, platform, record)
-                seal_mode = (raw if raw in NOTIFY_CRON_MODES else "errors", raw is not None)
-                with self._lock:
-                    record = self._sessions.get(session_id)
-                    # Only pin the consumed turn if no newer claim has pinned it or a later turn.
-                    # `!= current_turn` would also match a NEWER claim's later pin_turn and let this
-                    # stale seal clobber it (leaking events under the newer platform's off). `<`
-                    # writes solely when the pin is still older than the turn this seal consumed.
-                    if record is not None and record["pin_turn"] < current_turn:
-                        record["mode"], record["explicit"] = seal_mode
-                        record["pinned"] = True
-                        record["pin_turn"] = current_turn
-                    # Snapshot the ending turn's own gate decision too: a newer claim committing
-                    # during the resolve must not flip this seal's orphan verdict.
-                    seal_gate = self._seal_gate(session_id, platform, seal_mode)
-            # The ending turn gates on its OWN resolved mode even if a concurrent pre_llm_call
-            # re-pinned the shared record while the resolver ran (the host can abandon a
-            # timed-out hook without joining it). Never overwrite the newer pin.
-            self._emit_progress(snapshot, _mode_override=seal_mode, _gate_override=seal_gate)
+            self._emit_progress(snapshot)
             if interrupted:
                 return
             ref = turn_id or str(int(self._now()))
             if failed:
-                self._notify("turn_error", session_id, ref, _mode_override=seal_mode,
-                             _gate_override=seal_gate,
+                self._notify("turn_error", session_id, ref,
                              body=turn_exit_reason or "The agent stopped without finishing.")
             elif completed and captured is not None:
                 user_message, reply = captured
                 if not is_intentional_silence_response(reply):
-                    self._notify("reply", session_id, ref, _mode_override=seal_mode,
-                                 _gate_override=seal_gate,
-                                 subtitle=user_message,
+                    self._notify("reply", session_id, ref, subtitle=user_message,
                                  body=strip_trailing_silence_marker(reply))
         except Exception:
             logger.warning("hermex-push: on_session_end failed; a push was dropped", exc_info=True)
@@ -682,60 +440,9 @@ class HermexPush:
 
     def subagent_start(self, *, child_session_id: Optional[str] = None, parent_session_id: str = "",
                        **_: Any) -> None:
-        try:
-            if not child_session_id:
-                return
+        if child_session_id:
             with self._lock:
-                child = self._sessions.get(child_session_id)
-                if child is None:
-                    child = _blank_session()
-                    self._sessions.remember(child_session_id, child)
-                child["subagent"] = True
-                child["parent"] = parent_session_id or ""
-                # Migration-guarded inheritance (host convention for changed defaults): only an
-                # explicitly set notify_cron/notify_kanban gates delegated children as automation.
-                # Unset keeps 0.7.3 behavior — children of cron jobs push — so upgrading changes
-                # nothing until the user touches the knob. The host payload carries parent_session_id.
-                parent = self._sessions.get(parent_session_id) if parent_session_id else None
-                parent_platform = ""
-                # A root automation session is confirmed by its platform; a delegated child is
-                # confirmed only by observed lineage. An unconfirmed orphan's inherited="cron"
-                # is a synthetic fail-closed marker, NOT real cron lineage, so it must not
-                # propagate to a grandchild as confirmed (which would read only cron and bypass
-                # the kanban=off that silenced the orphan).
-                parent_confirmed = False
-                unresolved_automation = False
+                self._subagent_sessions.remember(child_session_id, True)
+                parent = self._automation.get(parent_session_id)
                 if parent is not None:
-                    parent_confirmed = not parent["subagent"] or parent["lineage_seen"]
-                    if parent_confirmed:
-                        # Spawn observed a confirmed parent: a later eviction must not reclassify
-                        # this child as unknown-lineage (a desktop parent's child keeps pushing).
-                        child["lineage_seen"] = True
-                        parent_platform = (parent["inherited"] or parent["platform"]).strip().lower()
-                        if parent["explicit"] and parent_platform in AUTOMATION_PLATFORMS:
-                            child["inherited"] = parent_platform
-                    # An automation parent whose pin has not committed yet (abandoned pre_llm_call)
-                    # is present-but-unresolved, not "missing": re-resolve here so an explicit off
-                    # still gates the child. subagent_start runs on the caller thread, unbounded.
-                    unresolved_automation = (parent_confirmed and not parent["explicit"]
-                                             and parent_platform in AUTOMATION_PLATFORMS)
-                # An unconfirmed-orphan parent leaves the grandchild's lineage unknown too.
-                unknown_parent = parent is not None and not parent_confirmed
-                orphan = bool(parent_session_id) and (
-                    parent is None or unresolved_automation or unknown_parent)
-            if orphan:
-                raw = (self._notify_automation(parent_platform)
-                       if parent_platform in AUTOMATION_PLATFORMS else self._resolve_orphan())
-                if raw is not None:
-                    with self._lock:
-                        child = self._sessions.get(child_session_id)
-                        if child is not None and not child["inherited"]:
-                            if parent_platform in AUTOMATION_PLATFORMS:
-                                child["inherited"] = parent_platform
-                            elif raw == "off":
-                                # Parent evicted: lineage unknown. Fail closed under explicit
-                                # off rather than emit a possibly-automation turn; bounded like
-                                # reply-capture eviction. Unset/errors keep 0.7.3 behavior.
-                                child["inherited"] = "cron"
-        except Exception:
-            logger.warning("hermex-push: subagent_start failed", exc_info=True)
+                    self._automation.remember(child_session_id, parent)

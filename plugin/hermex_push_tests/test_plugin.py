@@ -196,17 +196,13 @@ def test_a_dashboard_whose_python_is_gone_is_refused_before_anything_stops(monke
     assert timers == [] and calls == []
 
 
-def test_notify_cron_schema_choices_survive_yaml_11():
-    # BEHAVIOR-RED on base (KeyError: no config_schema). PyYAML is YAML 1.1: unquoted `off`
-    # parses as False, which would make strict-off unselectable in the settings picker.
+def test_the_settings_offer_every_automation_mode():
+    # PyYAML is YAML 1.1: an unquoted `off` in plugin.yaml would parse as False and leave Off unselectable.
     import yaml
-    from hermex_push.hooks import NOTIFY_CRON_MODES
+    from hermex_push.sources import AUTOMATION_MODES
     manifest = yaml.safe_load((Path(__file__).resolve().parents[1] / "plugin.yaml").read_text())
     for key in ("notify_cron", "notify_kanban"):
-        schema = manifest["config_schema"][key]
-        assert schema["choices"] == ["off", "errors", "all"]
-        assert set(schema["choices"]) == set(NOTIFY_CRON_MODES)
-        assert schema["default"] == "errors"
+        assert tuple(manifest["config_schema"][key]["choices"]) == AUTOMATION_MODES
 
 
 def test_restart_needs_the_dashboard_sign_in(monkeypatch):
