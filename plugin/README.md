@@ -15,9 +15,9 @@ with `hermes plugins enable hermex-push`, set `HERMEX_PUSH_RELAY_URL`, restart t
    `agent/turn_finalizer.py`, which invokes `on_session_end`. `invoke_hook` lazily discovers
    plugins, so hooks fire in any process that shares the Hermes home and has the plugin in
    `plugins.enabled`. Hermex's Bot connection runs through the Hermes Desktop backend
-   (`tui_gateway`); its sessions carry the source the creating client declared, `ios` for
-   phone-created sessions (observed on the owner's host), `desktop` or `tui` for its own
-   surfaces. The plugin maps `ios`/`desktop`/`tui` to `source: bot`, `webui` to
+   (`tui_gateway`); its sessions carry the source the creating client declared, `gui` for
+   Hermex, `ios` for other phone clients, `desktop` or `tui` for its own surfaces. The plugin maps
+   `gui`/`ios`/`desktop`/`tui` to `source: bot`, `webui` to
    `source: webui`, anything else (including `bot_room` group chats) to `other`. A session whose
    platform the turn hooks never named gets nothing (fail closed), so an evicted chat-platform
    session cannot be pushed to the phone by mistake.
