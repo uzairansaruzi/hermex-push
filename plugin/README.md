@@ -177,8 +177,8 @@ New branch on a Hermes chat only while `/capabilities` lists all three.
 They answer as the host's git routes do: `200 {"ok": true, "message": <git's output>}`, or
 `400 {"detail"}` when git fails. They run in the dashboard process through the host's own
 hardening: the path through `hermes_cli.web_server_files._fs_path`, git through
-`hermes_cli.web_git._git` (hardened argv, non-interactive env, no prompts), off the event loop with
-a 60 s timeout. An option-like `remote` or `start`, and a `name` the host's `_sanitize_branch`
+`hermes_cli.web_git._git_write` (hardened argv, non-interactive env, no prompts, repo filters kept),
+or `_git` on a host older than 1.0.0 that lacks it, off the event loop with a 60 s timeout. An option-like `remote` or `start`, and a `name` the host's `_sanitize_branch`
 would rewrite, are refused with 400 before git runs.
 
 ## Layout
