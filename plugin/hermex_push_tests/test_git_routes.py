@@ -5,6 +5,7 @@ hermes-agent isn't importable, as ``test_restart_needs_the_dashboard_sign_in`` d
 import importlib.util
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -122,3 +123,22 @@ def test_a_branch_name_the_host_would_rewrite_is_refused(client, host, repos):
         response = client.post(f"{PREFIX}/git/branch", json={"path": str(local), "name": name})
         assert response.status_code == 400, name
     assert git(local, "branch", "--show-current") == "main"
+
+
+def test_git_runs_through_the_hosts_write_helper_when_it_has_one(client, monkeypatch, tmp_path):
+    """hermes-agent 1.0.0's read-only ``_git`` blanks repo filters (git-crypt, LFS), so a write must
+    use ``_git_write``; an older host has only ``_git``."""
+    calls = []
+    web_git = types.ModuleType("hermes_cli.web_git")
+    web_git._git = lambda cwd, args, timeout: calls.append("_git") or (0, "", "")
+    web_git._git_write = lambda cwd, args, timeout: calls.append("_git_write") or (0, "", "")
+    files = types.ModuleType("hermes_cli.web_server_files")
+    files._fs_path = Path
+    monkeypatch.setitem(sys.modules, "hermes_cli", types.ModuleType("hermes_cli"))
+    monkeypatch.setitem(sys.modules, "hermes_cli.web_git", web_git)
+    monkeypatch.setitem(sys.modules, "hermes_cli.web_server_files", files)
+
+    assert client.post(f"{PREFIX}/git/pull", json={"path": str(tmp_path)}).status_code == 200
+    del web_git._git_write
+    assert client.post(f"{PREFIX}/git/pull", json={"path": str(tmp_path)}).status_code == 200
+    assert calls == ["_git_write", "_git"]
