@@ -7,7 +7,8 @@ constructs its agents with ``platform="webui"``.
 Group rooms (``bot_room``) and other clients stay ``other``. Chat platforms that already notify natively are skipped, as
 are cron and kanban sessions, which never have a human waiting on a phone — except a failed
 automation turn: ``turn_error`` is the one banner an automation still deserves, because nothing
-else surfaces a broken run on the phone.
+else surfaces a broken run on the phone. Terminal (``cli``) turns have someone at the terminal,
+so by default they push nothing at all.
 """
 
 from __future__ import annotations
@@ -27,9 +28,11 @@ NATIVE_NOTIFY_PLATFORMS = frozenset({
 SKIPPED_SESSION_PREFIXES = ("cron_", "kanban_")
 # Hermes 0.22+ names cron and kanban sessions "local-<hash>" and sets their platform to
 # "cron"/"kanban", so the id-prefix check alone no longer catches them.
-AUTOMATION_PLATFORMS = frozenset({"cron", "kanban"})
-# Each automation platform has a notify_<platform> setting: off, errors (only turn_error, the
-# default, because nothing else surfaces a broken run on the phone) or all.
+# Each platform here has a notify_<platform> setting: off, errors (only turn_error) or all, with
+# this default when the setting is missing or unrecognized. Automations default to errors, because
+# nothing else surfaces a broken run on the phone; a CLI user is at the terminal, so cli is off.
+NOTIFY_MODE_DEFAULTS = {"cron": "errors", "kanban": "errors", "cli": "off"}
+AUTOMATION_PLATFORMS = frozenset(NOTIFY_MODE_DEFAULTS)
 AUTOMATION_MODES = ("off", "errors", "all")
 
 
@@ -44,14 +47,16 @@ def coarse_source(platform: str | None) -> str:
 
 
 def should_notify(session_id: str | None, platform: str | None, kind: str | None = None,
-                  mode: str = "errors") -> bool:
+                  mode: str | None = None) -> bool:
     """Fail closed: a session whose platform is unknown could be a chat platform that already
     notified the user, so it gets nothing until a turn hook names its platform. ``kind`` is the
-    banner kind (progress calls omit it); ``mode`` is the automation platform's setting."""
+    banner kind (progress calls omit it); ``mode`` is the cron/kanban/cli platform's setting,
+    its default when omitted."""
     if not session_id:
         return False
     name = (platform or "").strip().lower()
     if name in AUTOMATION_PLATFORMS:
+        mode = mode or NOTIFY_MODE_DEFAULTS[name]
         return mode == "all" or (mode == "errors" and kind == "turn_error")
     if session_id.startswith(SKIPPED_SESSION_PREFIXES):
         return False

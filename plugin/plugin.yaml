@@ -40,6 +40,15 @@ config_schema:
       off: nothing, not even failures. errors: failed turns only (the default).
       all: every non-silent reply, failures, and Live Activity progress.
       [SILENT] replies never push.
+  notify_cli:
+    type: str
+    choices: ["off", "errors", "all"]
+    default: "off"
+    label: "Terminal (CLI) notifications"
+    description: >
+      Push banners for turns run in the hermes terminal CLI. off: nothing (the default).
+      errors: failed turns only. all: every non-silent reply, failures, and Live
+      Activity progress. [SILENT] replies never push.
 provides_hooks:
   - pre_llm_call
   - post_llm_call
