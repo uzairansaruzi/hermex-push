@@ -344,7 +344,7 @@ def test_an_unwatched_turn_sends_routine_progress_once_a_minute_after_the_grace(
     push = HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
                       now=lambda: clock["now"], schedule=lambda delay, fn: None)
     sender.result = "no_activity"  # no phone shows a Live Activity for this session
-    push.pre_llm_call(session_id="s", platform="cli")
+    push.pre_llm_call(session_id="s", platform="desktop")
     for second in range(1, 170):  # a tool boundary every second
         clock["now"] = 1000.0 + second
         push.pre_tool_call(tool_name="terminal", session_id="s")
