@@ -22,7 +22,7 @@ from typing import Any, Callable, Optional
 
 from . import PLUGIN_NAME, RELAY_URL_ENV
 from .keys import Keys, hermes_root, load_or_create_keys
-from .payload import notify_event, preview, progress_event
+from .payload import is_internal_notification, notify_event, preview, progress_event
 from .privacy import keyed_id
 from .progress import ProgressCoalescer, ProgressSnapshot
 from .relay import RelaySender, ResultFn, allowed_relay_url, notify_url
@@ -404,8 +404,11 @@ class HermexPush:
                 user_message, reply = captured
                 silent = (is_autonomous_silence_response if self._automation_of(session_id)
                           else is_intentional_silence_response)
-                if not silent(reply):
-                    self._notify("reply", session_id, ref, subtitle=user_message,
+                if not silent(reply) and not is_internal_notification(reply):
+                    # A machine-generated turn may still produce a useful final answer;
+                    # keep that answer, never the internal prompt as its subtitle.
+                    subtitle = "" if is_internal_notification(user_message) else user_message
+                    self._notify("reply", session_id, ref, subtitle=subtitle,
                                  body=strip_trailing_silence_marker(reply))
         except Exception:
             logger.warning("hermex-push: on_session_end failed; a push was dropped", exc_info=True)
