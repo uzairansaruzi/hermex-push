@@ -160,21 +160,15 @@ def test_restart_answers_202_then_reexecs_the_dashboard_with_its_own_command_lin
     assert calls == ["shut down sessions", ("execv", str(python), argv)]
 
 
-def test_windows_reexec_quotes_arguments_with_spaces(monkeypatch):
-    calls = []
-    api, _ = _restart_api(monkeypatch, calls)
-    python = r"C:\Users\Jane Doe\.hermes\venv\Scripts\python.exe"
-    monkeypatch.setattr(sys, "executable", python)
-    monkeypatch.setattr(sys, "orig_argv", [python, r"C:\Users\Jane Doe\.hermes\venv\Scripts\hermes.exe", "dashboard"])
+def test_windows_offers_no_restart(monkeypatch):
     monkeypatch.setattr(sys, "platform", "win32")
+    api, _ = _restart_api(monkeypatch, [])
+    app = FastAPI()
+    app.include_router(api.router, prefix="/api/plugins/hermex-push")
+    client = TestClient(app)
 
-    api._reexec()
-
-    assert calls[-1] == ("execv", python, [
-        r'"C:\Users\Jane Doe\.hermes\venv\Scripts\python.exe"',
-        r'"C:\Users\Jane Doe\.hermes\venv\Scripts\hermes.exe"',
-        "dashboard",
-    ])
+    assert "POST /restart" not in client.get("/api/plugins/hermex-push/capabilities").json()["routes"]
+    assert client.post("/api/plugins/hermex-push/restart").status_code == 404
 
 
 def test_a_failed_exec_keeps_the_dashboard_running_commands_and_can_be_tried_again(monkeypatch):

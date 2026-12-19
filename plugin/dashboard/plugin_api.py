@@ -15,7 +15,7 @@ It has no side effects and never answers 409, so a host that uses the plugin wit
 can still be read. A 404 on it means an older plugin or one the dashboard hasn't loaded.
 
 ``POST /restart`` (hermex#934) restarts the dashboard process this route runs in, so a plugin
-update Hermex installed is loaded without a trip to the host.
+update Hermex installed is loaded without a trip to the host. It isn't mounted on Windows.
 
 ``POST /git/fetch {path, remote?}``, ``POST /git/pull {path, remote?}`` and
 ``POST /git/branch {path, name, start?}`` (hermex#1236) are the git writes the host's own routes
@@ -37,7 +37,6 @@ import asyncio
 import contextlib
 import logging
 import os
-import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -107,7 +106,6 @@ async def get_provider_quota(provider: str = "", profile: str = "", refresh: boo
     return JSONResponse(body, headers={"Cache-Control": "no-store"})
 
 
-@router.post("/restart", status_code=202)
 def restart_dashboard() -> JSONResponse:
     """Answers 202, then re-execs this dashboard about a second later with its own command line.
 
@@ -118,6 +116,9 @@ def restart_dashboard() -> JSONResponse:
     launch and every flag the dashboard was started with. A second request while one is pending
     joins it. 409, with nothing stopped, when the interpreter this process started from is gone
     (a rebuilt virtualenv), since an exec could not replace it.
+
+    Not mounted on Windows (#56): it has no exec, so the replacement would be a new process its
+    supervisor never tracked, and Hermex asks for a restart on the host when the route is missing.
     """
     global _restart_pending
     if not (sys.orig_argv and os.access(sys.executable, os.X_OK)):
@@ -138,25 +139,25 @@ def _reexec() -> None:
     session's active-session lease: the new image keeps this PID and start time, so a lease left
     behind would still look live and refuse the reopened chat. A host without the teardown is
     still restarted. An exec that fails lowers the exit fence the teardown raised, so the process
-    keeps running commands, and lets the next request try again. Windows' exec joins argv with
-    spaces unquoted, so each argument is quoted first or a path with a space splits in two (#54)."""
+    keeps running commands, and lets the next request try again."""
     global _restart_pending
     with contextlib.suppress(Exception):
         sys.modules["tui_gateway.server"]._shutdown_sessions()
     for stream in (sys.stdout, sys.stderr):
         with contextlib.suppress(Exception):
             stream.flush()
-    argv = sys.orig_argv
-    if sys.platform == "win32":
-        argv = [subprocess.list2cmdline([arg]) for arg in argv]
     try:
-        os.execv(sys.executable, argv)
+        os.execv(sys.executable, sys.orig_argv)
     except Exception:
         _log.exception("hermex-push: could not restart the dashboard")
         with contextlib.suppress(Exception):
             sys.modules["tools.environments.base"]._exit_fenced = False
         with _restart_lock:
             _restart_pending = False
+
+
+if sys.platform != "win32":
+    router.add_api_route("/restart", restart_dashboard, methods=["POST"], status_code=202)
 
 
 class GitSyncBody(BaseModel):

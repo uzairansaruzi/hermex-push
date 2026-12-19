@@ -156,6 +156,9 @@ a `-m` launch and every flag. A `hermes dashboard` started without `--no-open` o
 tab again. The route answers 409, with nothing stopped, when the interpreter the dashboard started
 from is gone (a rebuilt virtualenv). Like the dashboard's own POST actions, the route
 relies on the app-wide Host check, auth gate and CORS policy, which cover every plugin route.
+The route isn't mounted on Windows, which has no exec: the replacement would get a new PID that
+Hermes Desktop or the `hermes.exe` launcher never tracked (#56). Without it in `GET /capabilities`,
+Hermex asks for a restart on the host instead.
 Hermex probes the public `/api/status` until the dashboard answers, then reads the pairing route
 for the new `plugin_version`.
 
