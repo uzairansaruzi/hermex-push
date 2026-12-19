@@ -37,6 +37,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -137,15 +138,19 @@ def _reexec() -> None:
     session's active-session lease: the new image keeps this PID and start time, so a lease left
     behind would still look live and refuse the reopened chat. A host without the teardown is
     still restarted. An exec that fails lowers the exit fence the teardown raised, so the process
-    keeps running commands, and lets the next request try again."""
+    keeps running commands, and lets the next request try again. Windows' exec joins argv with
+    spaces unquoted, so each argument is quoted first or a path with a space splits in two (#54)."""
     global _restart_pending
     with contextlib.suppress(Exception):
         sys.modules["tui_gateway.server"]._shutdown_sessions()
     for stream in (sys.stdout, sys.stderr):
         with contextlib.suppress(Exception):
             stream.flush()
+    argv = sys.orig_argv
+    if sys.platform == "win32":
+        argv = [subprocess.list2cmdline([arg]) for arg in argv]
     try:
-        os.execv(sys.executable, sys.orig_argv)
+        os.execv(sys.executable, argv)
     except Exception:
         _log.exception("hermex-push: could not restart the dashboard")
         with contextlib.suppress(Exception):
