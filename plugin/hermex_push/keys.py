@@ -14,11 +14,18 @@ unpair every phone; keys found there are migrated on first use.
 from __future__ import annotations
 
 import base64
-import fcntl
 import os
 import secrets
+import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 
 from . import PLUGIN_NAME
 
@@ -90,20 +97,33 @@ def _read_or_create(path: Path, make: "callable[[], bytes]") -> bytes:
     return data
 
 
+@contextmanager
+def _exclusive_lock(path: Path) -> Iterator[None]:
+    with open(path, "w") as fh:
+        if sys.platform == "win32":
+            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+
+
 def load_or_create_keys(home: Path | None = None) -> Keys:
     """Return the host's keys, generating any that are missing. Safe to call from every process."""
     directory = key_dir(home)
     directory.mkdir(parents=True, exist_ok=True)
-    with open(directory / ".keys.lock", "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        try:
-            _migrate_legacy_keys(directory, legacy_key_dir(home))
-            install = _read_or_create(
-                directory / "install_key", lambda: secrets.token_hex(INSTALL_KEY_HEX_CHARS // 2).encode("ascii")
-            ).decode("ascii").strip()
-            preview = _read_or_create(directory / "preview_key", lambda: secrets.token_bytes(PREVIEW_KEY_BYTES))
-        finally:
-            fcntl.flock(lock, fcntl.LOCK_UN)
+    with _exclusive_lock(directory / ".keys.lock"):
+        _migrate_legacy_keys(directory, legacy_key_dir(home))
+        install = _read_or_create(
+            directory / "install_key", lambda: secrets.token_hex(INSTALL_KEY_HEX_CHARS // 2).encode("ascii")
+        ).decode("ascii").strip()
+        preview = _read_or_create(directory / "preview_key", lambda: secrets.token_bytes(PREVIEW_KEY_BYTES))
     if len(install) != INSTALL_KEY_HEX_CHARS or len(preview) != PREVIEW_KEY_BYTES:
         raise ValueError("hermex-push key files are malformed; remove them to regenerate (this unpairs every device)")
     return Keys(install_key=install, preview_key=preview)
