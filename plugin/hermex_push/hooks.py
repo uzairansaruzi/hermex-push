@@ -27,7 +27,7 @@ from .privacy import keyed_id
 from .progress import ProgressCoalescer, ProgressSnapshot
 from .relay import RelaySender, ResultFn, allowed_relay_url, notify_url
 from .silence import is_autonomous_silence_response, is_intentional_silence_response, strip_trailing_silence_marker
-from .sources import AUTOMATION_MODES, AUTOMATION_PLATFORMS, coarse_source, should_notify
+from .sources import AUTOMATION_MODES, AUTOMATION_PLATFORMS, NOTIFY_MODE_DEFAULTS, coarse_source, should_notify
 
 logger = logging.getLogger("hermex_push")
 
@@ -100,18 +100,19 @@ def _install_config() -> dict:
 
 
 def automation_mode(platform: str) -> str:
-    """The host's ``notify_cron`` or ``notify_kanban`` setting, saved in the Profile hermex-push
-    is installed in and applied to every Profile it serves; anything unreadable or unrecognized
-    is ``errors``, the default."""
+    """The host's ``notify_cron``, ``notify_kanban`` or ``notify_cli`` setting, saved in the
+    Profile hermex-push is installed in and applied to every Profile it serves; anything missing,
+    unreadable or unrecognized is the platform's default (``errors``, or ``off`` for cli)."""
+    default = NOTIFY_MODE_DEFAULTS.get(platform, "errors")
     try:
         entry = _install_config().get("plugins", {}).get("entries", {}).get(PLUGIN_NAME) or {}
         raw = (entry.get("settings") or {}).get(f"notify_{platform}")
     except (Exception, SystemExit):  # the host's ConfigBackendUnavailable is a SystemExit
-        return "errors"
+        return default
     if raw is False:  # YAML 1.1 reads an unquoted off as false
         return "off"
     mode = str(raw).strip().lower()
-    return mode if mode in AUTOMATION_MODES else "errors"
+    return mode if mode in AUTOMATION_MODES else default
 
 
 def bot_name_for(profile: str) -> str:
@@ -155,7 +156,7 @@ def clarify_question(args: Optional[dict[str, Any]]) -> str:
     return str(args.get("question") or "") or "The agent has a question for you."
 
 
-# Delegated child session -> its parent's (automation platform, mode), or None. Shared by every
+# Delegated child session -> its parent's (cron/kanban/cli platform, mode), or None. Shared by every
 # Profile's HermexPush: a child delegated to another Profile runs its turns there, while
 # subagent_start fires on the parent's.
 _DELEGATED = _Recent()
@@ -187,7 +188,7 @@ class HermexPush:
         self._keys: Optional[Keys] = None
         self._platform_by_session = _Recent()
         self._reply_by_session = _Recent()
-        self._automation = _Recent()  # cron/kanban session_id -> (platform, mode)
+        self._automation = _Recent()  # cron/kanban/cli session_id -> (platform, mode)
         self._progress = ProgressCoalescer()
         self._flush_at: Optional[float] = None  # when the armed flush fires; None when unarmed
         self._flush_timer: Optional[threading.Timer] = None
@@ -261,8 +262,8 @@ class HermexPush:
         return should_notify(session_id, automation[0], kind, automation[1])
 
     def _refresh_automation(self, session_id: str, platform: str) -> None:
-        """Re-read a cron or kanban session's setting at each turn boundary; the progress flush
-        timer only reads the result."""
+        """Re-read a cron, kanban or cli session's setting at each turn boundary; the progress
+        flush timer only reads the result."""
         name = (platform or "").strip().lower()
         if name not in AUTOMATION_PLATFORMS:
             return
@@ -275,6 +276,10 @@ class HermexPush:
         the bot's name and the kind's label; the name is only read when a banner goes out."""
         platform, source, is_subagent = self._session(session_id)
         if not self._gate(session_id, platform, kind):
+            automation = self._automation_of(session_id)
+            if automation is not None:  # ids, platform and mode only, never content
+                logger.info("hermex-push: suppressed %s for session %s platform=%r notify_%s=%s",
+                            kind, session_id, automation[0], automation[0], automation[1])
             return
         keys = self._keys_or_none()
         if keys is None:

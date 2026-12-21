@@ -1,0 +1,37 @@
+{
+  "pre_llm_call": {
+    "session_id": "local-d215305f7e1dfaf978413fc93973452ef6221715f2effd4a09cc60ce20c4194e",
+    "task_id": "local-d215305f7e1dfaf978413fc93973452ef6221715f2effd4a09cc60ce20c4194e",
+    "turn_id": "turn-cli-1654",
+    "user_message": "Vilka filer ändrades i senaste committen?",
+    "conversation_history": [],
+    "is_first_turn": true,
+    "model": "claude-opus-5-5",
+    "platform": "cli",
+    "parent_session_id": "",
+    "sender_id": ""
+  },
+  "post_llm_call": {
+    "session_id": "local-d215305f7e1dfaf978413fc93973452ef6221715f2effd4a09cc60ce20c4194e",
+    "task_id": "local-d215305f7e1dfaf978413fc93973452ef6221715f2effd4a09cc60ce20c4194e",
+    "turn_id": "turn-cli-1654",
+    "user_message": "Vilka filer ändrades i senaste committen?",
+    "assistant_response": "Tre filer ändrades: README.md, plugin.yaml och sources.py.",
+    "conversation_history": [],
+    "model": "claude-opus-5-5",
+    "platform": "cli",
+    "side_question_token": null,
+    "review_signals": null
+  },
+  "on_session_end": {
+    "session_id": "local-d215305f7e1dfaf978413fc93973452ef6221715f2effd4a09cc60ce20c4194e",
+    "task_id": "local-d215305f7e1dfaf978413fc93973452ef6221715f2effd4a09cc60ce20c4194e",
+    "turn_id": "turn-cli-1654",
+    "completed": true,
+    "failed": false,
+    "interrupted": false,
+    "turn_exit_reason": "text_response(finish_reason=stop)",
+    "model": "claude-opus-5-5",
+    "platform": "cli"
+  }
+}

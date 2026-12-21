@@ -227,6 +227,8 @@ A subagent started by a job follows that job's setting. A reply the agent marks 
 pushes. The settings live in the Profile hermex-push is installed in and cover every Profile it
 serves; they are read at the start and end of every turn. Quote `"off"`
 when editing YAML by hand; an unrecognized value means `errors`.
+Terminal turns (platform `cli`) follow `notify_cli` the same way, except that its default, also
+for a missing or unrecognized value, is `off`, so a CLI turn pushes nothing unless you turn it on.
 
 ## Development
 
