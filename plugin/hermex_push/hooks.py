@@ -237,7 +237,9 @@ class HermexPush:
     # -- wiring ---------------------------------------------------------------------------
 
     def hook_callbacks(self) -> dict[str, Callable[..., None]]:
-        return {name: getattr(self, name) for name in HOOK_NAMES}
+        """Leaves out ``on_tool_start`` on a host without it, which would log an unknown hook."""
+        return {name: getattr(self, name) for name in HOOK_NAMES
+                if name != "on_tool_start" or self._question_hook == name}
 
     def close(self) -> None:
         """Plugin unload: stop the flush timer and the relay thread so a reload leaks nothing."""

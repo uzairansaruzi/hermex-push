@@ -22,6 +22,11 @@ export function hostDeadline(expiresIn: string | null, now: number): number | un
   return expiresIn && /^\d+$/.test(expiresIn) ? now + Math.min(Number(expiresIn), maxHold) : undefined;
 }
 
+/** Only questions and approvals have a host waiting; any other event's `expires_in` is ignored. */
+export function hostWaitsOn(event: PushEvent): boolean {
+  return event.kind === 'approval' || event.kind === 'clarify';
+}
+
 /**
  * All per-device delivery etiquette lives here; no storage, clocks, or network calls.
  * A session's activity replaces its reply and error banners, but approvals and questions
@@ -34,8 +39,7 @@ export function deliveryPolicy(event: PushEvent, device: Device, hasActivity: bo
   const prefs = device.prefs;
   if (event.is_subagent && prefs.mute_subagents) return { type: 'none' };
   if (event.kind === 'reply' && !repliesAllowed(event.session_id, prefs, now)) return { type: 'none' };
-  const prompt = event.kind === 'approval' || event.kind === 'clarify';
-  const hold = prompt && expires !== undefined ? expires - now : holds[event.kind];
+  const hold = hostWaitsOn(event) && expires !== undefined ? expires - now : holds[event.kind];
   if (hold <= 0) return { type: 'none' };
   return {
     type: 'banner', interruption: event.kind === 'reply' ? 'active' : 'time-sensitive',

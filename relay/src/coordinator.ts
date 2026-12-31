@@ -1,7 +1,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import { ApnsSender, senderFor, activityPush, bannerPush, endAlertPush, type ApnsSecrets, type SendResult } from './apns';
 import { canonicalJson, sha256, type Command, type Device, type NotificationEvent, type ProgressEvent } from './contract';
-import { activityTiming, deliveryPolicy, endAlert, type ActivityTiming } from './policy';
+import { activityTiming, deliveryPolicy, endAlert, hostWaitsOn, type ActivityTiming } from './policy';
 
 export interface Env extends ApnsSecrets {
   hermex_relay: KVNamespace;
@@ -181,11 +181,18 @@ export class InstallCoordinator extends DurableObject<Env> {
     const receipts = await this.ctx.storage.get<number>('receipts') ?? 0;
     if (!existing && receipts >= 4096) return { status: 429, result: 'event_limit' };
     const receipt: Receipt = existing ?? { expires: now + 600_000, completed: [] };
-    if (expires !== undefined) receipt.deadline = Math.min(expires, receipt.deadline ?? expires);
-    // Saved before the reads below can fail, so the retry they cause still finds the deadline.
-    if (existing) await this.ctx.storage.put(key, receipt);
-    // An expired row that was not swept yet is replaced, not counted again.
-    else await this.putDue({ [key]: receipt, receipts: stored ? receipts : receipts + 1 }, key, sweepAt(receipt.expires));
+    let saved = !!existing;
+    const save = async () => {
+      if (saved) await this.ctx.storage.put(key, receipt);
+      // An expired row that was not swept yet is replaced, not counted again.
+      else await this.putDue({ [key]: receipt, receipts: stored ? receipts : receipts + 1 }, key, sweepAt(receipt.expires));
+      saved = true;
+    };
+    if (hostWaitsOn(event) && expires !== undefined && expires < (receipt.deadline ?? Infinity)) {
+      receipt.deadline = expires;
+      // Saved before the reads below can fail, so the retry they cause still finds the deadline.
+      await save();
+    }
     // Read all KV revisions before making irreversible sends; missing KV data is retryable.
     const devices = await Promise.all(Object.entries(registry).map(async ([token, ref]) => ({ token, device: await this.device(ref) })));
     let retry = false;
@@ -196,7 +203,7 @@ export class InstallCoordinator extends DurableObject<Env> {
     }));
     // Reserve before APNs. A crash after acceptance cannot cause a replay to send twice.
     receipt.completed.push(...targets.map(target => target.token));
-    await this.ctx.storage.put(key, receipt);
+    await save();
     // Concurrent fan-out keeps one slow phone from exhausting the plugin's 10-second timeout.
     // A prompt can expire while storage is slow, so its clock is read again.
     const seconds = Math.floor((receipt.deadline === undefined ? now : Date.now()) / 1000);
