@@ -162,7 +162,14 @@ it('drops a question that expires on a slow retry or while the relay reads stora
   clock.mockReturnValue(1_800_000_006_000);
   expect((await request('notify?expires_in=3', 'POST', clarify)).status).toBe(200);
   expect(ApnsSender.prototype.send).toHaveBeenCalledTimes(1);
-  vi.spyOn(bindings.hermex_relay, 'get').mockImplementation((async () => { clock.mockReturnValue(1_800_000_008_000); return device; }) as never);
+  // The same slow retry, after a first attempt that could not read the device.
+  const unread = { ...clarify, event_id: '2'.repeat(32) };
+  const get = vi.spyOn(bindings.hermex_relay, 'get').mockImplementationOnce((async () => null) as never);
+  expect((await request('notify?expires_in=1', 'POST', unread)).status).toBe(503);
+  clock.mockReturnValue(1_800_000_007_000);
+  expect((await request('notify?expires_in=1', 'POST', unread)).status).toBe(200);
+  expect(ApnsSender.prototype.send).toHaveBeenCalledTimes(1);
+  get.mockImplementation((async () => { clock.mockReturnValue(1_800_000_008_000); return device; }) as never);
   expect((await request('notify?expires_in=1', 'POST', { ...clarify, event_id: '1'.repeat(32) })).status).toBe(200);
   expect(ApnsSender.prototype.send).toHaveBeenCalledTimes(1);
 });
