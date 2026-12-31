@@ -165,8 +165,14 @@ def test_an_approval_that_joins_a_waiting_one_sends_no_banner_until_the_host_ask
     push.pre_approval_request(command="rm x", session_id="s", tool_call_id="b", coalesced=True)
     assert len(notifications(sender)) == 1
     waits["approval"] = 30.0  # changed while it waited; the host keeps the wait it started with
+    push.pre_approval_request(command="rm x", session_id="s", tool_call_id="b", coalesced=True)
     push.pre_approval_request(command="rm x", session_id="s", tool_call_id="b")
     assert len(notifications(sender)) == 2 and sender.waits["approval"] == 7200.0
+    # One that adopted the other's answer leaves nothing behind for the call's next approval.
+    waits["approval"] = 7200.0
+    push.pre_approval_request(command="rm x", session_id="s", tool_call_id="c", coalesced=True)
+    push.post_approval_response(session_id="s", tool_call_id="c", coalesced=True)
+    waits["approval"] = 30.0
     push.pre_approval_request(command="rm y", session_id="s", tool_call_id="c")
     assert sender.waits["approval"] == 30.0
 

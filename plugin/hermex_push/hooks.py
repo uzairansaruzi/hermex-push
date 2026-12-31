@@ -521,8 +521,8 @@ class HermexPush:
                 if coalesced:
                     # Joined an identical prompt that already sent its banner and ends on that one's
                     # clock. If the host has to ask again, it fires this hook again without the flag,
-                    # for the wait it read before joining.
-                    self._joined_wait.remember((sid, tool_call_id), wait)
+                    # for the wait it read before it first joined one.
+                    self._joined_wait.remember((sid, tool_call_id), self._joined_wait.get((sid, tool_call_id), wait))
                     return
                 if tool_call_id:
                     wait = self._joined_wait.pop((sid, tool_call_id), wait)
@@ -534,10 +534,13 @@ class HermexPush:
         except Exception:
             logger.warning("hermex-push: pre_approval_request failed", exc_info=True)
 
-    def post_approval_response(self, *, session_key: str = "", session_id: str = "", **_: Any) -> None:
+    def post_approval_response(self, *, session_key: str = "", session_id: str = "", tool_call_id: str = "",
+                               **_: Any) -> None:
         try:
+            sid = self._approval_session(session_id, session_key)
             with self._lock:
-                snapshot = self._progress.resumed(self._approval_session(session_id, session_key), self._now())
+                self._joined_wait.pop((sid, tool_call_id), None)
+                snapshot = self._progress.resumed(sid, self._now())
             self._emit_progress(snapshot)
         except Exception:
             logger.warning("hermex-push: post_approval_response failed", exc_info=True)
