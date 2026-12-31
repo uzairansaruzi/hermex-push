@@ -198,8 +198,8 @@ export class InstallCoordinator extends DurableObject<Env> {
     receipt.completed.push(...targets.map(target => target.token));
     await this.ctx.storage.put(key, receipt);
     // Concurrent fan-out keeps one slow phone from exhausting the plugin's 10-second timeout.
-    // The clock is read again because a prompt can expire while storage is slow.
-    const seconds = Math.floor(Date.now() / 1000);
+    // A prompt can expire while storage is slow, so its clock is read again.
+    const seconds = Math.floor((receipt.deadline === undefined ? now : Date.now()) / 1000);
     const deliveries = await Promise.allSettled(targets.map(({ device, hasActivity }) => {
       const policy = deliveryPolicy(event, device, hasActivity, seconds, receipt.deadline);
       return policy.type === 'banner' ? this.sender.send(bannerPush(event, device, installHash, policy, seconds)) : 'sent';

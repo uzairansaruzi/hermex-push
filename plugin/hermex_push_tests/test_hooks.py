@@ -156,13 +156,19 @@ def test_a_question_is_sent_once_when_the_host_asks_it(keys, sender):
         assert [e.get("status", e["kind"]) for _, e in sender.events] == ["running", "waiting", "clarify"]
 
 
-def test_an_approval_that_joins_a_waiting_one_sends_no_banner_until_the_host_asks_again(push, sender):
+def test_an_approval_that_joins_a_waiting_one_sends_no_banner_until_the_host_asks_again(keys, sender):
+    waits = {"approval": 7200.0}
+    push = HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
+                      schedule=lambda delay, fn: None, prompt_wait=waits.get)
     push.pre_llm_call(session_id="s", platform="desktop")
     push.pre_approval_request(command="rm x", session_id="s", tool_call_id="a")
     push.pre_approval_request(command="rm x", session_id="s", tool_call_id="b", coalesced=True)
     assert len(notifications(sender)) == 1
+    waits["approval"] = 30.0  # changed while it waited; the host keeps the wait it started with
     push.pre_approval_request(command="rm x", session_id="s", tool_call_id="b")
-    assert len(notifications(sender)) == 2
+    assert len(notifications(sender)) == 2 and sender.waits["approval"] == 7200.0
+    push.pre_approval_request(command="rm y", session_id="s", tool_call_id="c")
+    assert sender.waits["approval"] == 30.0
 
 
 @pytest.mark.parametrize("package", [("approval.clarify_gateway", "approval.context"),

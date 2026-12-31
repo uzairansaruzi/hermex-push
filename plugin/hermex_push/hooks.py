@@ -169,7 +169,7 @@ def bot_name_for(profile: str) -> str:
 class _Recent(OrderedDict):
     """Bounded insertion-ordered map so long-lived gateways never grow without limit."""
 
-    def remember(self, key: str, value: Any) -> None:
+    def remember(self, key: Any, value: Any) -> None:
         self[key] = value
         self.move_to_end(key)
         while len(self) > MAX_TRACKED_SESSIONS:
@@ -227,6 +227,7 @@ class HermexPush:
         self._keys: Optional[Keys] = None
         self._platform_by_session = _Recent()
         self._reply_by_session = _Recent()
+        self._joined_wait = _Recent()  # (session_id, tool_call_id) of a coalesced approval -> its wait
         self._automation = _Recent()  # cron/kanban session_id -> (platform, mode)
         self._progress = ProgressCoalescer()
         self._flush_at: Optional[float] = None  # when the armed flush fires; None when unarmed
@@ -514,12 +515,17 @@ class HermexPush:
             with self._lock:
                 snapshot = self._progress.waiting(sid, self._now())
             self._emit_progress(snapshot)
-            if coalesced:
-                # Joined an identical prompt that already sent its banner and ends on that one's
-                # clock. If the host has to ask again, it fires this hook again without the flag.
-                return
             # An MCP server's own elicitation timeout can replace the host's, and no hook reports it.
             wait = None if surface.startswith("mcp-elicitation/") else self._prompt_wait("approval")
+            with self._lock:
+                if coalesced:
+                    # Joined an identical prompt that already sent its banner and ends on that one's
+                    # clock. If the host has to ask again, it fires this hook again without the flag,
+                    # for the wait it read before joining.
+                    self._joined_wait.remember((sid, tool_call_id), wait)
+                    return
+                if tool_call_id:
+                    wait = self._joined_wait.pop((sid, tool_call_id), wait)
             ref = request_id or tool_call_id or f"approval:{int(self._now())}"
             # The command is shell, not markdown: flattening would turn `*.md` or `__pycache__`
             # into a different command than the one awaiting approval.
