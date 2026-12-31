@@ -36,7 +36,7 @@ logger = logging.getLogger("hermex_push")
 CLARIFY_TOOL = "clarify"
 # The hermes-agent hooks this plugin observes; each is a same-named ``HermexPush`` method.
 HOOK_NAMES = (
-    "pre_llm_call", "post_llm_call", "on_session_end", "pre_tool_call", "post_tool_call",
+    "pre_llm_call", "post_llm_call", "on_session_end", "pre_tool_call", "on_tool_start", "post_tool_call",
     "pre_approval_request", "post_approval_response", "subagent_start",
 )
 MAX_TRACKED_SESSIONS = 4096
@@ -214,6 +214,7 @@ class HermexPush:
         self._keys: Optional[Keys] = None
         self._platform_by_session = _Recent()
         self._reply_by_session = _Recent()
+        self._approval_call = _Recent()  # session_id -> the tool call it last asked approval for
         self._automation = _Recent()  # cron/kanban session_id -> (platform, mode)
         self._progress = ProgressCoalescer()
         self._flush_at: Optional[float] = None  # when the armed flush fires; None when unarmed
@@ -445,17 +446,35 @@ class HermexPush:
         try:
             now = self._now()
             if tool_name == CLARIFY_TOOL:
-                with self._lock:
-                    snapshot = self._progress.waiting(session_id, now)
-                self._emit_progress(snapshot)
-                self._notify("clarify", session_id, tool_call_id or f"{tool_name}:{int(now)}",
-                             wait=self._prompt_wait("clarify"), body=clarify_question(args), request_id=tool_call_id)
+                self._question(session_id, tool_call_id or f"{tool_name}:{int(now)}", args, tool_call_id)
                 return
             with self._lock:
                 snapshot = self._progress.tool_started(session_id, tool_name, now)
             self._emit_progress(snapshot)
         except Exception:
             logger.warning("hermex-push: pre_tool_call failed", exc_info=True)
+
+    def _question(self, session_id: str, event_ref: str, args: Optional[dict[str, Any]], tool_call_id: str) -> None:
+        with self._lock:
+            snapshot = self._progress.waiting(session_id, self._now())
+        self._emit_progress(snapshot)
+        self._notify("clarify", session_id, event_ref, wait=self._prompt_wait("clarify"),
+                     body=clarify_question(args), request_id=tool_call_id)
+
+    def on_tool_start(self, *, tool_name: str = "", args: Optional[dict[str, Any]] = None, session_id: str = "",
+                      tool_call_id: str = "", **_: Any) -> None:
+        """Another plugin can make the user approve a question before it is asked. The approval's
+        banner replaced the question's, whose wait only starts now, so it is sent again. Hosts
+        without this hook send it once, before the approval."""
+        try:
+            if tool_name != CLARIFY_TOOL or not tool_call_id:
+                return
+            with self._lock:
+                approved = self._approval_call.get(session_id) == tool_call_id
+            if approved:
+                self._question(session_id, f"{tool_call_id}:approved", args, tool_call_id)
+        except Exception:
+            logger.warning("hermex-push: on_tool_start failed", exc_info=True)
 
     def post_tool_call(self, *, tool_name: str = "", session_id: str = "", **_: Any) -> None:
         try:
@@ -486,6 +505,7 @@ class HermexPush:
         try:
             sid = self._approval_session(session_id, session_key)
             with self._lock:
+                self._approval_call.remember(sid, tool_call_id)
                 snapshot = self._progress.waiting(sid, self._now())
             self._emit_progress(snapshot)
             if coalesced:

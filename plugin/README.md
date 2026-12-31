@@ -91,7 +91,8 @@ host in the Profile that is asking (`clarify.timeout` or `agent.clarify_timeout`
 `approvals.timeout`) and never changed. Its clock starts when the hook fires; a retry sends what is
 left, and nothing is sent once it runs out. The parameter is left out, and the relay uses its fixed
 hold, when the host has no reader for the setting and for an MCP elicitation, whose server can set
-its own timeout. An approval that joins an identical one already waiting sends no second banner.
+its own timeout. A question another plugin makes the user approve first is sent again, with a fresh wait,
+when it is actually asked (hosts with the `on_tool_start` hook). An approval that joins an identical one already waiting sends no second banner.
 Older relays ignore the parameter. It adds one thing the relay can see: how long the host waits.
 
 Progress (Live Activity state, routine updates at most one per session every five seconds,

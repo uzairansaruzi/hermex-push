@@ -142,14 +142,29 @@ it('keeps the original deadline when the plugin retries a question, and sends no
   const expirations = () => vi.mocked(ApnsSender.prototype.send).mock.calls.map(([push]) => push.expiration);
   vi.mocked(ApnsSender.prototype.send).mockResolvedValueOnce('retry');
   expect((await request('notify?expires_in=90', 'POST', clarify)).status).toBe(503);
-  clock.mockReturnValue(1_800_000_023_000);
+  // The retry left with 67 seconds to go and took four more to arrive.
+  clock.mockReturnValue(1_800_000_027_000);
   expect((await request('notify?expires_in=67', 'POST', clarify)).status).toBe(200);
   expect(expirations()).toEqual([1_800_000_090, 1_800_000_090]);
   expect((await request('notify?expires_in=0', 'POST', { ...clarify, event_id: '1'.repeat(32) })).status).toBe(200);
   expect(ApnsSender.prototype.send).toHaveBeenCalledTimes(2);
   // An older plugin says nothing, so the question keeps the fixed hold.
   expect((await request('notify', 'POST', { ...clarify, event_id: '2'.repeat(32) })).status).toBe(200);
-  expect(expirations()[2]).toBe(1_800_000_023 + 3600);
+  expect(expirations()[2]).toBe(1_800_000_027 + 3600);
+});
+
+it('drops a question that expires on a slow retry or while the relay reads storage', async () => {
+  await register();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
+  const clarify = { ...notification, kind: 'clarify' };
+  vi.mocked(ApnsSender.prototype.send).mockResolvedValueOnce('retry');
+  expect((await request('notify?expires_in=5', 'POST', clarify)).status).toBe(503);
+  clock.mockReturnValue(1_800_000_006_000);
+  expect((await request('notify?expires_in=3', 'POST', clarify)).status).toBe(200);
+  expect(ApnsSender.prototype.send).toHaveBeenCalledTimes(1);
+  vi.spyOn(bindings.hermex_relay, 'get').mockImplementation((async () => { clock.mockReturnValue(1_800_000_008_000); return device; }) as never);
+  expect((await request('notify?expires_in=1', 'POST', { ...clarify, event_id: '1'.repeat(32) })).status).toBe(200);
+  expect(ApnsSender.prototype.send).toHaveBeenCalledTimes(1);
 });
 
 it('isolates installs even when event ids and device tokens match', async () => {

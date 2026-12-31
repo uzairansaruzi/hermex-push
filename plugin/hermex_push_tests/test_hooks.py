@@ -141,6 +141,22 @@ def test_prompts_carry_their_own_wait_and_nothing_else_does(keys, sender):
     assert sender.waits["approval"] is None
 
 
+def test_a_question_that_needed_approval_is_sent_again_when_it_is_asked(push, sender):
+    push.pre_llm_call(session_id="s", platform="desktop")
+    question = {"tool_name": "clarify", "args": {"question": "Which?"}, "session_id": "s"}
+    push.pre_tool_call(**question, tool_call_id="c1")
+    push.on_tool_start(**question, tool_call_id="c1")
+    assert [e["kind"] for e in notifications(sender)] == ["clarify"]
+    push.pre_tool_call(**question, tool_call_id="c2")
+    push.pre_approval_request(command="clarify", session_id="s", tool_call_id="c2")
+    push.post_approval_response(session_id="s", choice="once")
+    push.on_tool_start(**question, tool_call_id="c2")
+    events = notifications(sender)
+    assert [e["kind"] for e in events] == ["clarify", "clarify", "approval", "clarify"]
+    assert events[1]["event_id"] != events[3]["event_id"]  # the relay would drop a repeat
+    assert sender.events[-2][1]["status"] == "waiting"
+
+
 def test_an_approval_that_joins_a_waiting_one_sends_no_banner_until_the_host_asks_again(push, sender):
     push.pre_llm_call(session_id="s", platform="desktop")
     push.pre_approval_request(command="rm x", session_id="s", tool_call_id="a")

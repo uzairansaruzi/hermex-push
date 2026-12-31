@@ -8,7 +8,8 @@ export interface Env extends ApnsSecrets {
   INSTALLS: DurableObjectNamespace<InstallCoordinator>;
 }
 type Registry = Record<string, string>;
-interface Receipt { expires: number; completed: string[]; finished?: boolean }
+/** `deadline` is the earliest UNIX second any attempt gave for the host's wait: a slow retry cannot extend it. */
+interface Receipt { expires: number; completed: string[]; finished?: boolean; deadline?: number }
 interface Activity {
   token: string;
   expires: number;
@@ -172,7 +173,6 @@ export class InstallCoordinator extends DurableObject<Env> {
 
   private async notify(installHash: string, event: NotificationEvent, registry: Registry, expires?: number): Promise<Outcome> {
     const now = Date.now();
-    const seconds = Math.floor(now / 1000);
     const key = `event:${event.event_id}`;
     const stored = await this.ctx.storage.get<Receipt>(key);
     const existing = stored && stored.expires > now ? stored : undefined;
@@ -180,14 +180,15 @@ export class InstallCoordinator extends DurableObject<Env> {
     // A counter row tracks stored receipts so the cap never lists them.
     const receipts = await this.ctx.storage.get<number>('receipts') ?? 0;
     if (!existing && receipts >= 4096) return { status: 429, result: 'event_limit' };
-    const receipt = existing ?? { expires: now + 600_000, completed: [] };
+    const receipt: Receipt = existing ?? { expires: now + 600_000, completed: [] };
+    if (expires !== undefined) receipt.deadline = Math.min(expires, receipt.deadline ?? expires);
     // Read all KV revisions before making irreversible sends; missing KV data is retryable.
     const devices = await Promise.all(Object.entries(registry).map(async ([token, ref]) => ({ token, device: await this.device(ref) })));
     let retry = false;
     let rejected = false;
     const targets = await Promise.all(devices.filter(({ token }) => !receipt.completed.includes(token)).map(async ({ token, device }) => {
       const activity = await this.activity(await this.activityKey(token, event.session_id), now);
-      return { token, device, policy: deliveryPolicy(event, device, !!activity, seconds, expires) };
+      return { token, device, hasActivity: !!activity };
     }));
     // Reserve before APNs. A crash after acceptance cannot cause a replay to send twice.
     receipt.completed.push(...targets.map(target => target.token));
@@ -195,8 +196,12 @@ export class InstallCoordinator extends DurableObject<Env> {
     // An expired row that was not swept yet is replaced, not counted again.
     else await this.putDue({ [key]: receipt, receipts: stored ? receipts : receipts + 1 }, key, sweepAt(receipt.expires));
     // Concurrent fan-out keeps one slow phone from exhausting the plugin's 10-second timeout.
-    const deliveries = await Promise.allSettled(targets.map(({ device, policy }) =>
-      policy.type === 'banner' ? this.sender.send(bannerPush(event, device, installHash, policy, seconds)) : 'sent'));
+    // The clock is read again because a prompt can expire while storage is slow.
+    const seconds = Math.floor(Date.now() / 1000);
+    const deliveries = await Promise.allSettled(targets.map(({ device, hasActivity }) => {
+      const policy = deliveryPolicy(event, device, hasActivity, seconds, receipt.deadline);
+      return policy.type === 'banner' ? this.sender.send(bannerPush(event, device, installHash, policy, seconds)) : 'sent';
+    }));
     for (const [index, delivery] of deliveries.entries()) {
       const target = targets[index];
       if (!target) continue;
