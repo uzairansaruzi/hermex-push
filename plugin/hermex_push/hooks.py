@@ -4,7 +4,7 @@ hermes-agent lifecycle hooks into relay events.
 Per turn: ``pre_llm_call`` records the platform and starts progress, ``post_llm_call`` captures
 the final reply text, ``on_session_end`` is the single boundary that sends exactly one ``reply``
 or ``turn_error`` (or nothing, for an interrupted turn or a reply the agent marked silent). Approvals come from the
-``pre_approval_request`` observer, questions from ``pre_tool_call`` on the ``clarify`` tool.
+``pre_approval_request`` observer, questions from the ``clarify`` tool starting (``host_question_hook``).
 Every callback swallows its own errors: a push must never break a turn. A session whose
 platform was never seen gets nothing (fail closed), so an evicted chat-platform session can
 never be pushed to the phone by mistake.
@@ -139,6 +139,17 @@ def prompt_wait(kind: str) -> Optional[float]:
     return None
 
 
+def host_question_hook() -> str:
+    """The hook that means a question is being asked. ``pre_tool_call`` runs before another plugin
+    can block the call or make the user approve it, which would use up the question's wait, so it
+    is only for hosts without ``on_tool_start``."""
+    try:
+        from hermes_cli.plugins import VALID_HOOKS
+    except Exception:
+        return "pre_tool_call"
+    return "on_tool_start" if "on_tool_start" in VALID_HOOKS else "pre_tool_call"
+
+
 def bot_name_for(profile: str) -> str:
     """The name Hermex's bot roster shows for a Profile: its Desktop title, then its
     ``display_name``, then the slug, with the default Profile as "Hermes". Read from the host's
@@ -199,11 +210,13 @@ class HermexPush:
         bot_name: Optional[Callable[[], str]] = None,
         notify_mode: Callable[[str], str] = automation_mode,
         prompt_wait: Callable[[str], Optional[float]] = prompt_wait,
+        question_hook: Optional[str] = None,
     ) -> None:
         self._profile = "" if profile == "default" else profile
         self._bot_name = bot_name or (lambda: bot_name_for(self._profile))
         self._notify_mode = notify_mode
         self._prompt_wait = prompt_wait
+        self._question_hook = question_hook or host_question_hook()
         self._sender = sender or RelaySender()
         self._keys_loader = keys_loader
         self._relay_url = relay_url
@@ -214,7 +227,6 @@ class HermexPush:
         self._keys: Optional[Keys] = None
         self._platform_by_session = _Recent()
         self._reply_by_session = _Recent()
-        self._approval_call = _Recent()  # session_id -> the tool call it last asked approval for
         self._automation = _Recent()  # cron/kanban session_id -> (platform, mode)
         self._progress = ProgressCoalescer()
         self._flush_at: Optional[float] = None  # when the armed flush fires; None when unarmed
@@ -446,7 +458,8 @@ class HermexPush:
         try:
             now = self._now()
             if tool_name == CLARIFY_TOOL:
-                self._question(session_id, tool_call_id or f"{tool_name}:{int(now)}", args, tool_call_id)
+                if self._question_hook == "pre_tool_call":
+                    self._question(session_id, args, tool_call_id)
                 return
             with self._lock:
                 snapshot = self._progress.tool_started(session_id, tool_name, now)
@@ -454,25 +467,19 @@ class HermexPush:
         except Exception:
             logger.warning("hermex-push: pre_tool_call failed", exc_info=True)
 
-    def _question(self, session_id: str, event_ref: str, args: Optional[dict[str, Any]], tool_call_id: str) -> None:
+    def _question(self, session_id: str, args: Optional[dict[str, Any]], tool_call_id: str) -> None:
+        now = self._now()
         with self._lock:
-            snapshot = self._progress.waiting(session_id, self._now())
+            snapshot = self._progress.waiting(session_id, now)
         self._emit_progress(snapshot)
-        self._notify("clarify", session_id, event_ref, wait=self._prompt_wait("clarify"),
-                     body=clarify_question(args), request_id=tool_call_id)
+        self._notify("clarify", session_id, tool_call_id or f"{CLARIFY_TOOL}:{int(now)}",
+                     wait=self._prompt_wait("clarify"), body=clarify_question(args), request_id=tool_call_id)
 
     def on_tool_start(self, *, tool_name: str = "", args: Optional[dict[str, Any]] = None, session_id: str = "",
                       tool_call_id: str = "", **_: Any) -> None:
-        """Another plugin can make the user approve a question before it is asked. The approval's
-        banner replaced the question's, whose wait only starts now, so it is sent again. Hosts
-        without this hook send it once, before the approval."""
         try:
-            if tool_name != CLARIFY_TOOL or not tool_call_id:
-                return
-            with self._lock:
-                approved = self._approval_call.get(session_id) == tool_call_id
-            if approved:
-                self._question(session_id, f"{tool_call_id}:approved", args, tool_call_id)
+            if tool_name == CLARIFY_TOOL and self._question_hook == "on_tool_start":
+                self._question(session_id, args, tool_call_id)
         except Exception:
             logger.warning("hermex-push: on_tool_start failed", exc_info=True)
 
@@ -505,7 +512,6 @@ class HermexPush:
         try:
             sid = self._approval_session(session_id, session_key)
             with self._lock:
-                self._approval_call.remember(sid, tool_call_id)
                 snapshot = self._progress.waiting(sid, self._now())
             self._emit_progress(snapshot)
             if coalesced:

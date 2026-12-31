@@ -38,9 +38,10 @@ export default {
     let command: Command;
     try {
       if (route === 'notify' && !rawToken && request.method === 'POST') {
+        // Before the body, so a slow upload counts against the wait.
+        const expires = hostDeadline(url.searchParams.get('expires_in'), Math.floor(Date.now() / 1000));
         const body = await readBody(request);
         if (body && typeof body === 'object' && 'kind' in body && typeof body.kind === 'string' && !knownKinds.has(body.kind)) return response(200, 'ignored');
-        const expires = hostDeadline(url.searchParams.get('expires_in'), Math.floor(Date.now() / 1000));
         command = { action: 'notify', event: eventSchema.parse(body), ...(expires === undefined ? {} : { expires }) };
       } else if (route === 'devices' && !rawToken && request.method === 'POST') {
         const device = deviceSchema.parse(await readBody(request));

@@ -11,7 +11,8 @@ from hermex_push.privacy import unseal
 def push(keys, sender):
     clock = {"now": 1000.0}
     p = HermexPush(profile="work", sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://relay.test/",
-                   now=lambda: clock["now"], schedule=lambda delay, fn: None, bot_name=lambda: "Inbox Triage")
+                   now=lambda: clock["now"], schedule=lambda delay, fn: None, bot_name=lambda: "Inbox Triage",
+                   question_hook="pre_tool_call")
     p.clock = clock
     return p
 
@@ -130,7 +131,8 @@ def test_clarify_and_approval_push_and_mark_waiting(push, sender, keys):
 
 def test_prompts_carry_their_own_wait_and_nothing_else_does(keys, sender):
     push = HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
-                      schedule=lambda delay, fn: None, prompt_wait={"clarify": 90.0, "approval": 300.0}.get)
+                      schedule=lambda delay, fn: None, prompt_wait={"clarify": 90.0, "approval": 300.0}.get,
+                      question_hook="pre_tool_call")
     push.pre_llm_call(session_id="s", platform="desktop")
     push.pre_tool_call(tool_name="clarify", args={"question": "Which?"}, session_id="s", tool_call_id="c")
     push.pre_approval_request(command="rm x", session_id="s", surface="gateway", tool_call_id="a")
@@ -141,20 +143,17 @@ def test_prompts_carry_their_own_wait_and_nothing_else_does(keys, sender):
     assert sender.waits["approval"] is None
 
 
-def test_a_question_that_needed_approval_is_sent_again_when_it_is_asked(push, sender):
-    push.pre_llm_call(session_id="s", platform="desktop")
-    question = {"tool_name": "clarify", "args": {"question": "Which?"}, "session_id": "s"}
-    push.pre_tool_call(**question, tool_call_id="c1")
-    push.on_tool_start(**question, tool_call_id="c1")
-    assert [e["kind"] for e in notifications(sender)] == ["clarify"]
-    push.pre_tool_call(**question, tool_call_id="c2")
-    push.pre_approval_request(command="clarify", session_id="s", tool_call_id="c2")
-    push.post_approval_response(session_id="s", choice="once")
-    push.on_tool_start(**question, tool_call_id="c2")
-    events = notifications(sender)
-    assert [e["kind"] for e in events] == ["clarify", "clarify", "approval", "clarify"]
-    assert events[1]["event_id"] != events[3]["event_id"]  # the relay would drop a repeat
-    assert sender.events[-2][1]["status"] == "waiting"
+def test_a_question_is_sent_once_when_the_host_asks_it(keys, sender):
+    question = {"tool_name": "clarify", "args": {"question": "Which?"}, "session_id": "s", "tool_call_id": "c"}
+    for hook, silent in (("on_tool_start", "pre_tool_call"), ("pre_tool_call", "on_tool_start")):
+        sender.events.clear()
+        push = HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
+                          schedule=lambda delay, fn: None, question_hook=hook)
+        push.pre_llm_call(session_id="s", platform="desktop")
+        getattr(push, silent)(**question)
+        assert [e.get("status", e["kind"]) for _, e in sender.events] == ["running"]
+        getattr(push, hook)(**question)
+        assert [e.get("status", e["kind"]) for _, e in sender.events] == ["running", "waiting", "clarify"]
 
 
 def test_an_approval_that_joins_a_waiting_one_sends_no_banner_until_the_host_asks_again(push, sender):

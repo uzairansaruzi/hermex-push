@@ -3,6 +3,7 @@ import { reset, runInDurableObject, runDurableObjectAlarm, evictDurableObject } 
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { Env as RelayEnv } from '../src/coordinator';
 import { ApnsSender } from '../src/apns';
+import worker from '../src/index';
 import { canonicalJson, sha256 } from '../src/contract';
 import { device, installKey, notification, progress } from './fixtures';
 
@@ -153,7 +154,7 @@ it('keeps the original deadline when the plugin retries a question, and sends no
   expect(expirations()[2]).toBe(1_800_000_027 + 3600);
 });
 
-it('drops a question that expires on a slow retry or while the relay reads storage', async () => {
+it('drops a question that expires on a slow retry, while its body uploads or while the relay reads storage', async () => {
   await register();
   const clock = vi.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
   const clarify = { ...notification, kind: 'clarify' };
@@ -169,7 +170,15 @@ it('drops a question that expires on a slow retry or while the relay reads stora
   clock.mockReturnValue(1_800_000_007_000);
   expect((await request('notify?expires_in=1', 'POST', unread)).status).toBe(200);
   expect(ApnsSender.prototype.send).toHaveBeenCalledTimes(1);
-  get.mockImplementation((async () => { clock.mockReturnValue(1_800_000_008_000); return device; }) as never);
+  const upload = new ReadableStream({ pull(controller) {
+    clock.mockReturnValue(1_800_000_008_000);
+    controller.enqueue(new TextEncoder().encode(JSON.stringify({ ...clarify, event_id: '3'.repeat(32) })));
+    controller.close();
+  } }, { highWaterMark: 0 });
+  const slow = new Request(`https://relay.test/installs/${installKey}/notify?expires_in=1`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: upload });
+  expect((await worker.fetch(slow, bindings)).status).toBe(200);
+  expect(ApnsSender.prototype.send).toHaveBeenCalledTimes(1);
+  get.mockImplementation((async () => { clock.mockReturnValue(1_800_000_010_000); return device; }) as never);
   expect((await request('notify?expires_in=1', 'POST', { ...clarify, event_id: '1'.repeat(32) })).status).toBe(200);
   expect(ApnsSender.prototype.send).toHaveBeenCalledTimes(1);
 });
