@@ -13,10 +13,12 @@ never be pushed to the phone by mistake.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import threading
 import time
 from collections import OrderedDict
+from importlib import import_module
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -114,6 +116,29 @@ def automation_mode(platform: str) -> str:
     return mode if mode in AUTOMATION_MODES else "errors"
 
 
+# The host's own readers of each prompt's timeout, newest module path first.
+_WAIT_READERS = {
+    "clarify": ("get_clarify_timeout", ("approval.clarify_gateway", "tools.clarify_gateway")),
+    "approval": ("_get_approval_timeout", ("approval.context", "tools.approval_context")),
+}
+
+
+def prompt_wait(kind: str) -> Optional[float]:
+    """Seconds the host will wait on a question or approval, from the function its own wait calls,
+    in the same Profile scope. ``inf`` for a question without a limit (a timeout of 0 or less; an
+    approval with one ends at once), None on a host without the reader."""
+    reader, modules = _WAIT_READERS[kind]
+    for module in modules:
+        try:
+            seconds = float(getattr(import_module(module), reader)())
+        except (Exception, SystemExit):  # the host's ConfigBackendUnavailable is a SystemExit
+            continue
+        if seconds > 0:
+            return seconds
+        return math.inf if kind == "clarify" else 0.0
+    return None
+
+
 def bot_name_for(profile: str) -> str:
     """The name Hermex's bot roster shows for a Profile: its Desktop title, then its
     ``display_name``, then the slug, with the default Profile as "Hermes". Read from the host's
@@ -173,10 +198,12 @@ class HermexPush:
         schedule: Optional[Callable[[float, Callable[[], None]], Any]] = None,
         bot_name: Optional[Callable[[], str]] = None,
         notify_mode: Callable[[str], str] = automation_mode,
+        prompt_wait: Callable[[str], Optional[float]] = prompt_wait,
     ) -> None:
         self._profile = "" if profile == "default" else profile
         self._bot_name = bot_name or (lambda: bot_name_for(self._profile))
         self._notify_mode = notify_mode
+        self._prompt_wait = prompt_wait
         self._sender = sender or RelaySender()
         self._keys_loader = keys_loader
         self._relay_url = relay_url
@@ -232,13 +259,14 @@ class HermexPush:
             self._relay_url_cache = (self._now(), url)
         return url
 
-    def _send(self, event: dict[str, Any], on_result: Optional[ResultFn] = None) -> bool:
+    def _send(self, event: dict[str, Any], on_result: Optional[ResultFn] = None,
+              wait: Optional[float] = None) -> bool:
         url = self._relay()
         keys = self._keys_or_none()
         if not url or keys is None or self._closed:
             logger.debug("hermex-push: relay not configured; dropping a %s event", event.get("kind"))
             return False
-        return self._sender.enqueue(notify_url(url, keys.install_key), event, on_result)
+        return self._sender.enqueue(notify_url(url, keys.install_key), event, on_result, wait)
 
     def _session(self, session_id: str) -> tuple[str, str, bool]:
         platform = self._platform_by_session.get(session_id, "")
@@ -270,8 +298,10 @@ class HermexPush:
         with self._lock:
             self._automation.remember(session_id, (name, mode))
 
-    def _notify(self, kind: str, session_id: str, event_ref: str, **content: Any) -> None:
-        """Seal one banner. ``content`` is the ``preview`` fields besides the title, which is
+    def _notify(self, kind: str, session_id: str, event_ref: str, *, wait: Optional[float] = None,
+                **content: Any) -> None:
+        """Seal one banner. ``wait`` is how long the host waits on a prompt, None when that is
+        unknown or nothing waits. ``content`` is the ``preview`` fields besides the title, which is
         the bot's name and the kind's label; the name is only read when a banner goes out."""
         platform, source, is_subagent = self._session(session_id)
         if not self._gate(session_id, platform, kind):
@@ -286,7 +316,7 @@ class HermexPush:
         self._send(notify_event(
             kind=kind, session_id=session_id, event_ref=event_ref, source=source, is_subagent=is_subagent,
             keys=keys, preview=sealed, now=self._now(),
-        ))
+        ), wait=wait)
 
     # -- progress -------------------------------------------------------------------------
 
@@ -419,7 +449,7 @@ class HermexPush:
                     snapshot = self._progress.waiting(session_id, now)
                 self._emit_progress(snapshot)
                 self._notify("clarify", session_id, tool_call_id or f"{tool_name}:{int(now)}",
-                             body=clarify_question(args), request_id=tool_call_id)
+                             wait=self._prompt_wait("clarify"), body=clarify_question(args), request_id=tool_call_id)
                 return
             with self._lock:
                 snapshot = self._progress.tool_started(session_id, tool_name, now)
@@ -450,7 +480,7 @@ class HermexPush:
 
     def pre_approval_request(self, *, command: str = "", description: str = "", session_key: str = "",
                              session_id: str = "", surface: str = "", request_id: str = "",
-                             tool_call_id: str = "", **_: Any) -> None:
+                             tool_call_id: str = "", coalesced: bool = False, **_: Any) -> None:
         if surface == "smart":  # auxiliary-model decision, nobody is waiting
             return
         try:
@@ -458,10 +488,16 @@ class HermexPush:
             with self._lock:
                 snapshot = self._progress.waiting(sid, self._now())
             self._emit_progress(snapshot)
+            if coalesced:
+                # Joined an identical prompt that already sent its banner and ends on that one's
+                # clock. If the host has to ask again, it fires this hook again without the flag.
+                return
+            # An MCP server's own elicitation timeout can replace the host's, and no hook reports it.
+            wait = None if surface.startswith("mcp-elicitation/") else self._prompt_wait("approval")
             ref = request_id or tool_call_id or f"approval:{int(self._now())}"
             # The command is shell, not markdown: flattening would turn `*.md` or `__pycache__`
             # into a different command than the one awaiting approval.
-            self._notify("approval", sid, ref, subtitle=description, body=command, request_id=request_id,
+            self._notify("approval", sid, ref, wait=wait, subtitle=description, body=command, request_id=request_id,
                          markdown=False)
         except Exception:
             logger.warning("hermex-push: pre_approval_request failed", exc_info=True)

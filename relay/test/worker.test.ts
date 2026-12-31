@@ -135,6 +135,23 @@ it('expires dedupe receipts after ten minutes', async () => {
   expect(ApnsSender.prototype.send).toHaveBeenCalledTimes(2);
 });
 
+it('keeps the original deadline when the plugin retries a question, and sends nothing after it', async () => {
+  await register();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
+  const clarify = { ...notification, kind: 'clarify' };
+  const expirations = () => vi.mocked(ApnsSender.prototype.send).mock.calls.map(([push]) => push.expiration);
+  vi.mocked(ApnsSender.prototype.send).mockResolvedValueOnce('retry');
+  expect((await request('notify?expires_in=90', 'POST', clarify)).status).toBe(503);
+  clock.mockReturnValue(1_800_000_023_000);
+  expect((await request('notify?expires_in=67', 'POST', clarify)).status).toBe(200);
+  expect(expirations()).toEqual([1_800_000_090, 1_800_000_090]);
+  expect((await request('notify?expires_in=0', 'POST', { ...clarify, event_id: '1'.repeat(32) })).status).toBe(200);
+  expect(ApnsSender.prototype.send).toHaveBeenCalledTimes(2);
+  // An older plugin says nothing, so the question keeps the fixed hold.
+  expect((await request('notify', 'POST', { ...clarify, event_id: '2'.repeat(32) })).status).toBe(200);
+  expect(expirations()[2]).toBe(1_800_000_023 + 3600);
+});
+
 it('isolates installs even when event ids and device tokens match', async () => {
   await register();
   await request('devices', 'POST', device, '2'.repeat(64));

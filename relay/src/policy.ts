@@ -6,24 +6,40 @@ export type Delivery =
   | { type: 'activity' }
   | { type: 'banner'; interruption: 'active' | 'time-sensitive'; collapseId: string; threadId: string; preview: boolean; hold: number };
 
-// An approval is moot after the host's five-minute approval timeout, a question after its one-hour
-// clarify timeout; a reply or failure is still news an hour later.
+// Approvals and questions use these only when the plugin does not say how long the host waits (older
+// plugins, MCP elicitations); a reply or failure is still news an hour later.
 const holds: Record<NotificationEvent['kind'], number> = { approval: 300, clarify: 3600, reply: 3600, turn_error: 3600 };
+
+// The longest APNs stores a push.
+const maxHold = 30 * 24 * 60 * 60;
+
+/**
+ * When the host stops waiting, from the notify URL's `expires_in` (seconds left, or `unlimited`), on the
+ * relay's clock. Anything else counts as not said, so a plugin's alert is never refused over it.
+ */
+export function hostDeadline(expiresIn: string | null, now: number): number | undefined {
+  if (expiresIn === 'unlimited') return now + maxHold;
+  return expiresIn && /^\d+$/.test(expiresIn) ? now + Math.min(Number(expiresIn), maxHold) : undefined;
+}
 
 /**
  * All per-device delivery etiquette lives here; no storage, clocks, or network calls.
  * A session's activity replaces its reply and error banners, but approvals and questions
  * still banner: the activity's silent `waiting` update alone would leave the agent blocked unseen.
+ * `expires` holds one of those until the host stops waiting, and drops it after. Times are UNIX seconds.
  */
-export function deliveryPolicy(event: PushEvent, device: Device, hasActivity: boolean, now: number): Delivery {
+export function deliveryPolicy(event: PushEvent, device: Device, hasActivity: boolean, now: number, expires?: number): Delivery {
   if (event.kind === 'progress') return hasActivity ? { type: 'activity' } : { type: 'none' };
   if (hasActivity && event.kind !== 'approval' && event.kind !== 'clarify') return { type: 'none' };
   const prefs = device.prefs;
   if (event.is_subagent && prefs.mute_subagents) return { type: 'none' };
   if (event.kind === 'reply' && !repliesAllowed(event.session_id, prefs, now)) return { type: 'none' };
+  const prompt = event.kind === 'approval' || event.kind === 'clarify';
+  const hold = prompt && expires !== undefined ? expires - now : holds[event.kind];
+  if (hold <= 0) return { type: 'none' };
   return {
     type: 'banner', interruption: event.kind === 'reply' ? 'active' : 'time-sensitive',
-    collapseId: event.collapse_id, threadId: event.thread_id, preview: prefs.previews, hold: holds[event.kind],
+    collapseId: event.collapse_id, threadId: event.thread_id, preview: prefs.previews, hold,
   };
 }
 

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import queue
 import threading
 import time
@@ -39,6 +40,13 @@ def allowed_relay_url(url: str) -> bool:
 
 def notify_url(relay_url: str, install_key: str) -> str:
     return f"{relay_url.rstrip('/')}/installs/{install_key}/notify"
+
+
+def _expiring_url(url: str, remaining: float) -> str:
+    """The wait goes in the query because relays that predate it reject an unknown body field with
+    a final 400 and ignore the query. It is what remains rather than a time, so the host's and the
+    relay's clocks need not agree."""
+    return f"{url}?expires_in={'unlimited' if remaining == math.inf else math.ceil(remaining)}"
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -75,18 +83,23 @@ def _urllib_post(url: str, body: bytes) -> tuple[int, str]:
 class RelaySender:
     """Queue of relay-bound events drained by one daemon thread."""
 
-    def __init__(self, post: PostFn = _urllib_post, *, sleep: Callable[[float], None] = time.sleep) -> None:
+    def __init__(self, post: PostFn = _urllib_post, *, sleep: Callable[[float], None] = time.sleep,
+                 clock: Callable[[], float] = time.monotonic) -> None:
         self._post = post
         self._sleep = sleep
+        self._clock = clock  # monotonic, like the host's own prompt waits
         self._queue: "queue.Queue[Any]" = queue.Queue(maxsize=QUEUE_LIMIT)
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
 
-    def enqueue(self, url: str, event: dict[str, Any], on_result: Optional[ResultFn] = None) -> bool:
+    def enqueue(self, url: str, event: dict[str, Any], on_result: Optional[ResultFn] = None,
+                wait: Optional[float] = None) -> bool:
         """Queue one event; ``on_result`` gets the relay's ``result`` on the drain thread after a
-        2xx, and is never called when delivery fails."""
+        2xx, and is never called when delivery fails. ``wait`` is how many seconds from now the
+        event stays worth delivering: ``inf`` for no limit, None when unknown."""
+        deadline = None if wait is None else self._clock() + wait
         try:
-            self._queue.put_nowait((url, event, on_result))
+            self._queue.put_nowait((url, event, on_result, deadline))
         except queue.Full:
             logger.warning("hermex-push: relay queue full; dropping a %s event", event.get("kind"))
             return False
@@ -114,28 +127,38 @@ class RelaySender:
             if item is _STOP:
                 self._queue.task_done()
                 return
-            url, event, on_result = item
+            url, event, on_result, deadline = item
             try:
-                self.deliver(url, event, on_result)
+                self.deliver(url, event, on_result, deadline)
             except Exception:
                 logger.debug("hermex-push: relay delivery raised", exc_info=True)
             finally:
                 self._queue.task_done()
 
-    def deliver(self, url: str, event: dict[str, Any], on_result: Optional[ResultFn] = None) -> bool:
+    def deliver(self, url: str, event: dict[str, Any], on_result: Optional[ResultFn] = None,
+                deadline: Optional[float] = None) -> bool:
         """Synchronous POST, retried on a network error or 5xx after each of
         ``RETRY_DELAYS_SECONDS`` (4 attempts, about 23 s); a 4xx is final. Progress gets a single
         attempt: retrying would multiply traffic during a relay outage to resend a state the next
         update replaces. The turn's last progress (``done`` / ``failed``) is retried: nothing
         follows to replace it, and the relay withholds the reply banner while the activity it ends
         still runs. Retries hold the drain thread, so later events wait behind them.
+        ``deadline`` is on this sender's clock: each attempt tells the relay what is left of it, and
+        none is made once it passes.
         A 2xx hands the relay's ``result`` to ``on_result``. Never logs the body."""
         body = json.dumps(event, separators=(",", ":")).encode("utf-8")
         replaceable = event.get("kind") == "progress" and event.get("status") not in ("done", "failed")
         delays = () if replaceable else RETRY_DELAYS_SECONDS
         for attempt in range(len(delays) + 1):
+            target = url
+            if deadline is not None:
+                remaining = deadline - self._clock()
+                if remaining <= 0:
+                    logger.info("hermex-push: dropped a %s event the host stopped waiting on", event.get("kind"))
+                    return False
+                target = _expiring_url(url, remaining)
             try:
-                status, result = self._post(url, body)
+                status, result = self._post(target, body)
             except Exception as exc:
                 status, result, reason = 0, "", type(exc).__name__
             else:

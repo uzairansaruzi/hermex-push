@@ -3,7 +3,7 @@ import types
 
 import pytest
 
-from hermex_push.hooks import HermexPush, bot_name_for
+from hermex_push.hooks import HermexPush, bot_name_for, prompt_wait
 from hermex_push.privacy import unseal
 
 
@@ -126,6 +126,44 @@ def test_clarify_and_approval_push_and_mark_waiting(push, sender, keys):
     assert [e["status"] for _, e in sender.events if e["kind"] == "progress"] == ["running", "waiting"]
     push.post_approval_response(session_id="s", session_key="s", choice="once")
     assert [e["status"] for _, e in sender.events if e["kind"] == "progress"][-1] == "running"
+
+
+def test_prompts_carry_their_own_wait_and_nothing_else_does(keys, sender):
+    push = HermexPush(sender=sender, keys_loader=lambda: keys, relay_url=lambda: "https://r",
+                      schedule=lambda delay, fn: None, prompt_wait={"clarify": 90.0, "approval": 300.0}.get)
+    push.pre_llm_call(session_id="s", platform="desktop")
+    push.pre_tool_call(tool_name="clarify", args={"question": "Which?"}, session_id="s", tool_call_id="c")
+    push.pre_approval_request(command="rm x", session_id="s", surface="gateway", tool_call_id="a")
+    run_turn(push, session_id="s")
+    assert sender.waits == {"progress": None, "clarify": 90.0, "approval": 300.0, "reply": None}
+    # The server's own timeout may apply, and the hook does not say.
+    push.pre_approval_request(command="ok?", session_id="s", surface="mcp-elicitation/files", tool_call_id="e")
+    assert sender.waits["approval"] is None
+
+
+def test_an_approval_that_joins_a_waiting_one_sends_no_banner_until_the_host_asks_again(push, sender):
+    push.pre_llm_call(session_id="s", platform="desktop")
+    push.pre_approval_request(command="rm x", session_id="s", tool_call_id="a")
+    push.pre_approval_request(command="rm x", session_id="s", tool_call_id="b", coalesced=True)
+    assert len(notifications(sender)) == 1
+    push.pre_approval_request(command="rm x", session_id="s", tool_call_id="b")
+    assert len(notifications(sender)) == 2
+
+
+@pytest.mark.parametrize("package", [("approval.clarify_gateway", "approval.context"),
+                                     ("tools.clarify_gateway", "tools.approval_context")])
+def test_prompt_wait_reads_the_hosts_own_timeouts(monkeypatch, package):
+    for name in ("approval", "tools", "approval.clarify_gateway", "approval.context",
+                 "tools.clarify_gateway", "tools.approval_context"):
+        monkeypatch.setitem(sys.modules, name, None)
+    assert prompt_wait("clarify") is None and prompt_wait("approval") is None
+    clarify, approval = (types.ModuleType(name) for name in package)
+    monkeypatch.setitem(sys.modules, package[0].partition(".")[0], types.ModuleType("package"))
+    monkeypatch.setitem(sys.modules, package[0], clarify)
+    monkeypatch.setitem(sys.modules, package[1], approval)
+    for seconds, question, command in ((7200, 7200, 7200), (0, float("inf"), 0), (-1, float("inf"), 0)):
+        clarify.get_clarify_timeout = approval._get_approval_timeout = lambda: seconds
+        assert (prompt_wait("clarify"), prompt_wait("approval")) == (question, command)
 
 
 def test_questions_are_flattened_but_approval_commands_stay_verbatim(push, sender, keys):

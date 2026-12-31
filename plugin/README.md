@@ -84,6 +84,16 @@ A `null` seal means encryption failed on the host; the phone shows a generic
 banner. `event_id` is stable per turn or request for relay dedupe; `thread_id` and
 `collapse_id` are stable per session. All three are HMAC-SHA256 keyed from the install key.
 
+A question or approval also tells the relay how long the host will wait, so APNs drops a banner the
+phone was offline for once nobody is waiting: the URL gains `?expires_in=<whole seconds left>`, or
+`unlimited` for a question on a host with a clarify timeout of 0 or less. The wait is read from the
+host in the Profile that is asking (`clarify.timeout` or `agent.clarify_timeout`, and
+`approvals.timeout`) and never changed. Its clock starts when the hook fires; a retry sends what is
+left, and nothing is sent once it runs out. The parameter is left out, and the relay uses its fixed
+hold, when the host has no reader for the setting and for an MCP elicitation, whose server can set
+its own timeout. An approval that joins an identical one already waiting sends no second banner.
+Older relays ignore the parameter. It adds one thing the relay can see: how long the host waits.
+
 Progress (Live Activity state, routine updates at most one per session every five seconds,
 status changes always through). When the relay answers `no_activity` (no phone shows a Live
 Activity for the session), routine updates slow to one a minute after the turn's first 30
