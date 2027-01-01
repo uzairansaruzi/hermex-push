@@ -49,7 +49,8 @@ export type Command =
   | { action: 'delete-device'; token: string }
   | { action: 'put-activity'; token: string; session: string; activityToken: string }
   | { action: 'delete-activity'; token: string; session: string }
-  | { action: 'notify'; event: PushEvent };
+  /** `expires` is the UNIX second the host stops waiting on a question or approval, when the plugin said. */
+  | { action: 'notify'; event: PushEvent; expires?: number };
 
 /** JSON with object keys sorted at every level, so equal records hash equally whatever order zod emits. */
 export function canonicalJson(value: unknown): string {

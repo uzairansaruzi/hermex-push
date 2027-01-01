@@ -63,14 +63,19 @@ def test_declared_versions_match_the_loaded_version():
     } == dict.fromkeys(["plugin.yaml", "pyproject.toml", "dashboard/manifest.json"], PLUGIN_VERSION)
 
 
-def test_register_declares_platform_and_every_manifest_hook():
+@pytest.mark.parametrize("missing", [set(), {"on_tool_start"}])
+def test_register_declares_platform_and_every_manifest_hook_the_host_has(monkeypatch, missing):
+    declared = set(yaml.safe_load((ROOT / "plugin.yaml").read_text())["provides_hooks"])
+    host = types.ModuleType("hermes_cli.plugins")
+    host.VALID_HOOKS = declared - missing
+    monkeypatch.setitem(sys.modules, "hermes_cli", types.ModuleType("hermes_cli"))
+    monkeypatch.setitem(sys.modules, "hermes_cli.plugins", host)
     plugin = _load(ROOT / "__init__.py", "hermex_push_plugin_under_test")
     ctx = FakeCtx()
     plugin.register(ctx)
     assert ctx.platform["name"] == "hermex" and ctx.platform["required_env"] == ["HERMEX_PUSH_RELAY_URL"]
     assert ctx.platform["pii_safe"] is True
-    declared = set(yaml.safe_load((ROOT / "plugin.yaml").read_text())["provides_hooks"])
-    assert set(ctx.hooks) == declared
+    assert set(ctx.hooks) == host.VALID_HOOKS
     ctx.unload()  # registered and callable
 
 

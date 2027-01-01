@@ -3,6 +3,7 @@ import { reset, runInDurableObject, runDurableObjectAlarm, evictDurableObject } 
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { Env as RelayEnv } from '../src/coordinator';
 import { ApnsSender } from '../src/apns';
+import worker from '../src/index';
 import { canonicalJson, sha256 } from '../src/contract';
 import { device, installKey, notification, progress } from './fixtures';
 
@@ -133,6 +134,53 @@ it('expires dedupe receipts after ten minutes', async () => {
   clock.mockReturnValue(1_800_000_600_000);
   await request('notify', 'POST', notification);
   expect(ApnsSender.prototype.send).toHaveBeenCalledTimes(2);
+});
+
+it('keeps the original deadline when the plugin retries a question, and sends nothing after it', async () => {
+  await register();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
+  const clarify = { ...notification, kind: 'clarify' };
+  const expirations = () => vi.mocked(ApnsSender.prototype.send).mock.calls.map(([push]) => push.expiration);
+  vi.mocked(ApnsSender.prototype.send).mockResolvedValueOnce('retry');
+  expect((await request('notify?expires_in=90', 'POST', clarify)).status).toBe(503);
+  // The retry left with 67 seconds to go and took four more to arrive.
+  clock.mockReturnValue(1_800_000_027_000);
+  expect((await request('notify?expires_in=67', 'POST', clarify)).status).toBe(200);
+  expect(expirations()).toEqual([1_800_000_090, 1_800_000_090]);
+  expect((await request('notify?expires_in=0', 'POST', { ...clarify, event_id: '1'.repeat(32) })).status).toBe(200);
+  expect(ApnsSender.prototype.send).toHaveBeenCalledTimes(2);
+  // An older plugin says nothing, so the question keeps the fixed hold.
+  expect((await request('notify', 'POST', { ...clarify, event_id: '2'.repeat(32) })).status).toBe(200);
+  expect(expirations()[2]).toBe(1_800_000_027 + 3600);
+});
+
+it('drops a question that expires on a slow retry, while its body uploads or while the relay reads storage', async () => {
+  await register();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
+  const clarify = { ...notification, kind: 'clarify' };
+  vi.mocked(ApnsSender.prototype.send).mockResolvedValueOnce('retry');
+  expect((await request('notify?expires_in=5', 'POST', clarify)).status).toBe(503);
+  clock.mockReturnValue(1_800_000_006_000);
+  expect((await request('notify?expires_in=3', 'POST', clarify)).status).toBe(200);
+  expect(ApnsSender.prototype.send).toHaveBeenCalledTimes(1);
+  // The same slow retry, after a first attempt that could not read the device.
+  const unread = { ...clarify, event_id: '2'.repeat(32) };
+  const get = vi.spyOn(bindings.hermex_relay, 'get').mockImplementationOnce((async () => null) as never);
+  expect((await request('notify?expires_in=1', 'POST', unread)).status).toBe(503);
+  clock.mockReturnValue(1_800_000_007_000);
+  expect((await request('notify?expires_in=1', 'POST', unread)).status).toBe(200);
+  expect(ApnsSender.prototype.send).toHaveBeenCalledTimes(1);
+  const upload = new ReadableStream({ pull(controller) {
+    clock.mockReturnValue(1_800_000_008_000);
+    controller.enqueue(new TextEncoder().encode(JSON.stringify({ ...clarify, event_id: '3'.repeat(32) })));
+    controller.close();
+  } }, { highWaterMark: 0 });
+  const slow = new Request(`https://relay.test/installs/${installKey}/notify?expires_in=1`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: upload });
+  expect((await worker.fetch(slow, bindings)).status).toBe(200);
+  expect(ApnsSender.prototype.send).toHaveBeenCalledTimes(1);
+  get.mockImplementation((async () => { clock.mockReturnValue(1_800_000_010_000); return device; }) as never);
+  expect((await request('notify?expires_in=1', 'POST', { ...clarify, event_id: '1'.repeat(32) })).status).toBe(200);
+  expect(ApnsSender.prototype.send).toHaveBeenCalledTimes(1);
 });
 
 it('isolates installs even when event ids and device tokens match', async () => {

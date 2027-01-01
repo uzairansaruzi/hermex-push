@@ -18,6 +18,29 @@ def test_deliver_backs_off_through_server_errors():
     assert sleeps == [2.0, 6.0, 15.0]
 
 
+def test_a_prompt_retry_sends_what_is_left_of_the_wait_and_stops_at_the_deadline():
+    clock, urls = {"now": 100.0}, []
+
+    def sleep(seconds):
+        clock["now"] += seconds
+
+    def post(url, body):
+        urls.append(url)
+        return 503, "delivery_retry"
+
+    def attempts(wait):
+        urls.clear()
+        sender = RelaySender(post=post, sleep=sleep, clock=lambda: clock["now"])
+        sender.enqueue("https://r/notify", {"kind": "clarify"}, wait=wait)
+        sender.wait_idle()
+        return [url.removeprefix("https://r/notify") for url in urls]
+
+    assert attempts(90) == ["?expires_in=90", "?expires_in=88", "?expires_in=82", "?expires_in=67"]
+    assert attempts(5) == ["?expires_in=5", "?expires_in=3"]
+    assert attempts(float("inf")) == ["?expires_in=unlimited"] * 4
+    assert attempts(None) == [""] * 4
+
+
 def test_deliver_does_not_retry_client_errors():
     calls = []
 

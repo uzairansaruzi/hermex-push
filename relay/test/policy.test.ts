@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { activityTiming, deliveryPolicy, endAlert } from '../src/policy';
+import { activityTiming, deliveryPolicy, endAlert, hostDeadline } from '../src/policy';
 import { device, notification, progress } from './fixtures';
 
 describe('delivery policy', () => {
@@ -17,6 +17,16 @@ describe('delivery policy', () => {
     expect(deliveryPolicy({ ...notification, kind: 'approval', is_subagent: true }, device, true, 0)).toEqual({ type: 'none' });
     expect(deliveryPolicy(progress, device, true, 0)).toEqual({ type: 'activity' });
     expect(deliveryPolicy(progress, device, false, 0)).toEqual({ type: 'none' });
+  });
+  it('holds a prompt until the host stops waiting, then drops it; other banners keep their own hold', () => {
+    for (const kind of ['approval', 'clarify'] as const) {
+      expect(deliveryPolicy({ ...notification, kind }, device, true, 1000, 1090)).toMatchObject({ type: 'banner', hold: 90 });
+      expect(deliveryPolicy({ ...notification, kind }, device, true, 1090, 1090)).toEqual({ type: 'none' });
+    }
+    expect(deliveryPolicy(notification, device, false, 1090, 1090)).toMatchObject({ type: 'banner', hold: 3600 });
+  });
+  it.each([['90', 1090], ['86400', 87_400], ['0', 1000], ['unlimited', 2_593_000], ['99999999999', 2_593_000], [null, undefined], ['', undefined], ['-5', undefined], ['soon', undefined]])('reads expires_in=%s', (value, expected) => {
+    expect(hostDeadline(value, 1000)).toBe(expected);
   });
   it('applies reply, subagent, and preview preferences separately', () => {
     const muted = { ...device, prefs: { ...device.prefs, replies: false, previews: false } };

@@ -39,10 +39,12 @@ class CapturingSender(RelaySender):
     def __init__(self):
         super().__init__(post=lambda url, body: (200, "accepted"))
         self.events = []
+        self.waits = {}  # banner kind -> the wait it was last sent with
         self.result = "accepted"
 
-    def enqueue(self, url, event, on_result=None):
+    def enqueue(self, url, event, on_result=None, wait=None):
         self.events.append((url, event))
+        self.waits[event["kind"]] = wait
         if on_result is not None:
             on_result(self.result)
         return True

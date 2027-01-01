@@ -45,6 +45,7 @@ provides_hooks:
   - post_llm_call
   - on_session_end
   - pre_tool_call
+  - on_tool_start
   - post_tool_call
   - pre_approval_request
   - post_approval_response
